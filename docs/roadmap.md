@@ -63,8 +63,8 @@ What changed from the plan while building it:
 ### Phase 3: Train the diagnostician (weeks 5 to 6, about $9.50 of API credit)
 
 - [x] About 300 fault-injected runs, about 2,000 labelled windows (300 runs, 1,983 windows)
-- [x] Teacher rationales through the batch API: the script, with a hard spend cap and resume
-- [ ] Teacher run itself (paid, on your own Anthropic account)
+- [x] Teacher rationales through the Claude batch API or DeepSeek: the script, with a hard spend cap and resume
+- [ ] Teacher run itself (paid, with your own DeepSeek or Anthropic key)
 - [x] QLoRA training script and Kaggle notebook, GGUF export, Ollama Modelfile
 - [ ] Fine-tune run on Kaggle and `ollama create`
 - [x] `diagnose_run`, with the rules as fallback

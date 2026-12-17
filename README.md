@@ -248,7 +248,19 @@ python -m gpuops.diagnose.teacher plan                             # free: what 
 
 The committed `data/diagnosis/` already holds the runs, windows and manifest (with sha256 of each file), so you can skip straight to the next part.
 
-**1. Teacher rationales (paid, about $8).** Claude Opus 5.5 rewrites the evidence and explanation for each train and val window, through the Batches API at half price. It is told the true class and onset and never changes them. Every answer is checked: valid JSON, 1 to 4 evidence lines, each quoting a number that is in the window. Failures keep the plain template text.
+**1. Teacher rationales (paid, optional).** A large model rewrites the evidence and explanation for each train and val window. It is told the true class and onset and never changes them. Every answer is checked: valid JSON, 1 to 4 evidence lines, each quoting a number that is in the window. Failures keep the plain template text. Skipping this step is fine: the model then trains on the template text, and everything after works the same.
+
+Pick one provider. Either way the key stays in your own terminal; nothing in the repo stores it.
+
+With DeepSeek (about $3 off-peak for `deepseek-v4-pro`, about $0.80 for `deepseek-flash`; peak hours cost double):
+
+```bash
+export DEEPSEEK_API_KEY=...                                    # in your own shell, never in a file you commit
+python -m gpuops.diagnose.teacher plan --provider deepseek     # free: shows the estimate first
+python -m gpuops.diagnose.teacher run --provider deepseek --max-usd 8.00
+```
+
+With Claude (Opus 5.5 through the Batches API at half price, about $8 at the cap):
 
 ```bash
 pip install -e ".[teacher]"
@@ -256,7 +268,7 @@ ant auth login                       # or set ANTHROPIC_API_KEY in your own shel
 python -m gpuops.diagnose.teacher run --max-usd 8.00
 ```
 
-The cap is hard: a batch is only sent if its worst case (every answer using all its tokens) fits in what is left after the real cost of earlier batches, and an interrupted run resumes without paying twice. Failure windows go first, so if the cap is reached the windows left on template text are healthy ones. Commit `data/diagnosis/teacher/rationales.jsonl` afterwards so the notebook can use it.
+The cap is hard for both. For DeepSeek, each request is only sent if its worst case (all 1,500 output tokens at the peak price) fits in what is left of the cap, and the recorded spend uses peak prices too, so as long as the prices in `deepseek.py` match DeepSeek's page, your bill should not be higher than what the script reports. A timeout or server error is counted at its full worst case, since it may have been billed. For Claude, a batch is only sent if its worst case fits after the real cost of earlier batches. Both resume without paying twice. Failure windows go first, so if the cap is reached the windows left on template text are healthy ones. Commit `data/diagnosis/teacher/rationales.jsonl` afterwards so the notebook can use it.
 
 **2. Fine-tune (free, Kaggle).** Open `training/qlora_kaggle.ipynb` on Kaggle with a T4, add your Hugging Face token as the `HF_TOKEN` secret after accepting the Llama 3.2 license, and run it. It builds the SFT files, trains a rank-16 QLoRA adapter for 2 epochs with the loss on the answer only, scores the merged model on test windows, and writes a q8_0 GGUF. `training/sft.py` is the same training code for any CUDA machine.
 

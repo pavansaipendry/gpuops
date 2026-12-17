@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from gpuops.diagnose import batch, dataset, evals, teacher
+from gpuops.diagnose import batch, dataset, deepseek, evals, teacher
 from gpuops.diagnose.ollama import DiagnoserError, OllamaDiagnoser
 from gpuops.diagnose.rules import RuleDiagnoser
 from gpuops.diagnose.schema import ACTION_FOR, FAILURE_CLASSES, Diagnosis, diagnosis_json_schema
@@ -301,6 +301,158 @@ def test_teacher_answers_are_checked(tmp_path: Path):
     # The SFT target keeps the label's class and action; only the wording comes from the teacher.
     target, source = dataset.target_for(rows[0], out["a:final"]["rationale"])
     assert source == "teacher" and target.failure_class == "nan_loss" and target.action == ACTION_FOR["nan_loss"]
+
+
+# -- deepseek teacher ---------------------------------------------------------------------
+
+GOOD_RATIONALE = {
+    "evidence": ["loss became nan at step 60"],
+    "root_cause": "The loss overflowed.",
+    "recommended_action": "Roll back to step 50 and add gradient clipping.",
+    "confidence": 0.9,
+}
+
+
+def _ds_items(n: int, model: str = "deepseek-v4-pro") -> list:
+    return [teacher.deepseek_request_for(_window_row("nan", f"w{i}:final"), model) for i in range(n)]
+
+
+def _ds_client(handler) -> httpx.Client:
+    return httpx.Client(base_url=deepseek.BASE_URL, transport=httpx.MockTransport(handler))
+
+
+def _ds_answer(text: str, finish: str = "stop", completion: int = 400) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "choices": [{"message": {"content": text}, "finish_reason": finish}],
+            "usage": {"prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 900, "completion_tokens": completion},
+        },
+    )
+
+
+def test_deepseek_request_shape():
+    item = teacher.deepseek_request_for(_window_row("nan"))
+    p = item.params
+    assert item.custom_id == "run-1__final" and p["model"] == "deepseek-v4-pro"
+    assert p["response_format"] == {"type": "json_object"} and p["thinking"] == {"type": "disabled"}
+    assert p["messages"][0]["role"] == "system" and "json" in p["messages"][0]["content"]
+    assert "nan_loss" in p["messages"][1]["content"]
+    assert "system" not in p and "output_config" not in p
+
+
+def test_deepseek_cost_maths():
+    m = 1_000_000
+    usage = {"prompt_cache_hit_tokens": m, "prompt_cache_miss_tokens": m, "completion_tokens": m}
+    assert math.isclose(deepseek.usage_usd("deepseek-v4-pro", usage), 0.044 + 1.32 + 3.96)  # peak by default
+    assert math.isclose(deepseek.usage_usd("deepseek-v4-pro", usage, peak=False), 0.022 + 0.66 + 1.98)
+    with pytest.raises(ValueError, match="no price"):
+        deepseek.rates("deepseek-unknown")
+
+
+def test_deepseek_runner_answers_and_resumes(tmp_path: Path):
+    calls: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        calls.append(body)
+        assert body["thinking"] == {"type": "disabled"}
+        return _ds_answer(json.dumps(GOOD_RATIONALE))
+
+    items = _ds_items(5)
+    raw = tmp_path / "deepseek.answers.jsonl"
+    runner = deepseek.CappedDeepSeekRunner(_ds_client(handler), raw, max_usd=5.0, workers=3, log=lambda _: None)
+    spent = runner.run(items)
+    assert len(calls) == 5 and len(runner.answered_ids()) == 5
+    assert math.isclose(spent, 5 * (900 * 1.32 + 400 * 3.96) / 1e6, rel_tol=1e-3)
+
+    # A second run with the same file sends nothing and keeps the spend it already recorded.
+    again = deepseek.CappedDeepSeekRunner(_ds_client(handler), raw, max_usd=5.0, log=lambda _: None)
+    assert math.isclose(again.run(items), spent) and len(calls) == 5
+
+
+def test_deepseek_cap_is_never_passed(tmp_path: Path):
+    items = _ds_items(40)
+    worst = deepseek.worst_case_usd(items[0])
+    cap = worst * 6.5
+    runner = deepseek.CappedDeepSeekRunner(
+        _ds_client(lambda req: _ds_answer(json.dumps(GOOD_RATIONALE), completion=1500)),
+        tmp_path / "a.jsonl",
+        max_usd=cap,
+        workers=4,
+        log=lambda _: None,
+    )
+    with pytest.raises(batch.CapReached):
+        runner.run(items)
+    assert runner.spent <= cap
+    assert 0 < len(runner.answered_ids()) < 40
+
+
+def test_deepseek_unknown_outcomes_are_charged_in_full(tmp_path: Path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=req)
+
+    items = _ds_items(1)
+    runner = deepseek.CappedDeepSeekRunner(_ds_client(handler), tmp_path / "a.jsonl", max_usd=1.0, log=lambda _: None)
+    runner.run(items)
+    assert math.isclose(runner.spent, deepseek.worst_case_usd(items[0]), rel_tol=1e-3)
+    assert runner.answered_ids() == set()
+
+
+def test_deepseek_answers_flow_into_collect(tmp_path: Path):
+    rows = [_window_row("nan", f"{c}:final") for c in "abcd"]
+    dataset.write_jsonl(tmp_path / "windows.jsonl.gz", rows)
+    replies = {
+        "a": _ds_answer(json.dumps(GOOD_RATIONALE)),
+        "b": _ds_answer('{"evidence": ["loss became nan at step 60"], "root', finish="length"),
+        "c": _ds_answer("", finish="content_filter"),
+        "d": httpx.Response(400, json={"error": {"message": "bad request"}}),
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        content = json.loads(req.content)["messages"][1]["content"]
+        for key, resp in replies.items():
+            if content.endswith(f" marker-{key}"):
+                return resp
+        raise AssertionError("unexpected window")
+
+    items = [teacher.deepseek_request_for(r) for r in rows]
+    for item, key in zip(items, "abcd", strict=True):  # the custom id is not sent, so tag each request
+        item.params["messages"][1]["content"] += f" marker-{key}"
+    raw = tmp_path / "teacher" / "deepseek.answers.jsonl"
+    raw.parent.mkdir()
+    runner = deepseek.CappedDeepSeekRunner(_ds_client(handler), raw, max_usd=1.0, workers=1, log=lambda _: None)
+    runner.run(items)
+    counts = teacher.collect(tmp_path, [tmp_path / "teacher" / "answers.jsonl", raw], tmp_path / "rationales.jsonl")
+    out = {r["id"]: r for r in dataset.read_jsonl(tmp_path / "rationales.jsonl")}
+    assert counts == {"ok": 1, "rejected": 3, "missing": 0}
+    assert out["a:final"]["ok"]
+    assert out["b:final"]["reason"] == "cut off at max_tokens"
+    assert out["c:final"]["reason"] == "refused"
+    assert out["d:final"]["reason"].startswith("HTTP 400")
+
+
+def test_deepseek_plan_is_free_and_bounded():
+    items = _ds_items(10, "deepseek-flash")
+    pl = deepseek.plan(items, 8.0, teacher.EXPECTED_OUTPUT_TOKENS)
+    assert pl.requests == 10 and pl.expected_offpeak_usd <= pl.expected_peak_usd <= pl.worst_case_usd
+    assert pl.fit_in_cap_expected == 10
+
+
+def test_teacher_cli_runs_deepseek(tmp_path: Path, monkeypatch, capsys):
+    dataset.write_jsonl(tmp_path / "windows.jsonl.gz", [_window_row("nan", f"{c}:final") for c in "abc"])
+    client = _ds_client(lambda req: _ds_answer(json.dumps(GOOD_RATIONALE)))
+    monkeypatch.setattr(deepseek, "client_from_env", lambda: client)
+    assert teacher.main(["run", "--provider", "deepseek", "--data", str(tmp_path), "--max-usd", "0.50"]) == 0
+    out = capsys.readouterr().out
+    assert "'ok': 3" in out
+    assert (tmp_path / "teacher" / "deepseek.answers.jsonl").exists()
+
+
+def test_deepseek_key_comes_only_from_the_environment(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="DEEPSEEK_API_KEY"):
+        deepseek.client_from_env()
 
 
 # -- evals -------------------------------------------------------------------------------
