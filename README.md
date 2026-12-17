@@ -298,15 +298,15 @@ modal volume get gpuops-train runs/<run>/gpuops-diagnose-q8_0.gguf deploy/ollama
 
 `--gpus 2 --gpu A10` picks another shape; `--timeout-min` overrides the hard timeout; `--model` picks another base model, such as an ungated copy of Llama 3.2 3B while Meta reviews your access request. Each command prints the hourly rate, a rough estimate and the most it can cost; without `--yes` it stops there and bills nothing. (It doesn't ask y/N, because `modal run` draws its spinner over the prompt.) `caffeinate -i` keeps a Mac awake, since `modal run` stops the app if the laptop disconnects; leave it off on Linux. The training container has a hard timeout of twice the rough estimate (at least 45 minutes), and Modal stops it there, so the default 4 x L4 run cannot cost more than about $4.60. The estimates use Modal's December 2026 prices and a guessed throughput; `bench` replaces the guess with a measured one. Results land in `training/results/`; commit them.
 
-Scaling, measured by `bench` (40 optimizer steps at a fixed global batch of 16, the first 5 left out as warmup):
+Scaling, measured by `bench` on Modal on December 17, 2026 (QLoRA on `unsloth/Llama-3.2-3B-Instruct`, an ungated copy of Meta's Llama 3.2 3B Instruct weights; 40 optimizer steps at a fixed global batch of 16, the first 5 left out as warmup):
 
 | GPUs | Samples/s | Tokens/s | Speedup | Scaling efficiency |
 |---|---|---|---|---|
-| 1 x L4 | | | 1.00x | 100% |
-| 2 x L4 | | | | |
-| 4 x L4 | | | | |
+| 1 x L4 | 1.0 | 1,341 | 1.00x | 100% |
+| 2 x L4 | 1.93 | 2,582 | 1.93x | 96% |
+| 4 x L4 | 3.7 | 4,957 | 3.70x | 92% |
 
-Not run yet. Expect less than linear: each step ends with an all-reduce of the LoRA gradients over PCIe, and with only 16 examples per step, 4 GPUs get 4 each.
+Four GPUs train 3.7 times as fast as one, keeping 92% of linear scaling. The loss comes from the end of each step, where DDP all-reduces the LoRA gradients over PCIe (the L4s have no NVLink), and from the smaller per-GPU batch: a global batch of 16 leaves each of 4 GPUs only 4 examples per step. Raw numbers are in `training/results/scaling.json`.
 
 **3. Serve.** Locally with Ollama: put the GGUF next to `deploy/ollama/Modelfile`, then:
 
