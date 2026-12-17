@@ -25,6 +25,7 @@ from .auth import SPEND, AccessDenied, JWTVerifier, Principal, current_principal
 from .backends import Backend, make_backend
 from .config import Settings
 from .db import Database
+from .diagnose.schema import DiagnosisResult
 from .guards import ApprovalReplayGuard, ScopeGuard
 from .ingest import IngestAPI
 from .models import (
@@ -52,6 +53,8 @@ gpuops runs and operates ML training jobs. Typical loop:
    (run://{run_id}/metrics/{key}, run://{run_id}/logs) and can be watched with subscriptions/listen.
 3. detect_anomalies runs deterministic checks (NaN, loss spikes and divergence, gradient spikes,
    throughput drops, stalls) and names the newest checkpoint saved before the first anomaly.
+   diagnose_run goes one step further: it names the failure class, the step it began, the
+   evidence and the single recovery action (for example rollback_and_lower_lr).
 4. rollback_run starts a child run from that checkpoint, optionally with new hyperparameters
    (for example a lower lr). The parent is never modified; lineage links the two.
 Runs on a paid resource class cost money. Call estimate_cost first. A launch whose worst-case
@@ -336,6 +339,13 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         stalls. Also returns the newest checkpoint saved before the first anomaly."""
         return await _call(service.detect, run_id, principal())
 
+    @mcp.tool(annotations=READ_ONLY)
+    async def diagnose_run(run_id: str) -> DiagnosisResult:
+        """Name what went wrong with a run (healthy, lr_spike, nan_loss, data_stall, oom, bad_shard or
+        preemption), the step it started, the evidence from the run's own metrics and logs, and the
+        one recovery action to take. Read-only: it never changes the run."""
+        return await _call(service.diagnose, run_id, principal())
+
     @mcp.tool(annotations=WRITES)
     async def rollback_run(
         run_id: str,
@@ -416,10 +426,10 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         return (
             f"Triage training run {run_id}.\n"
             f"1. Call get_run and read run://{run_id}/config.\n"
-            f"2. Call detect_anomalies. If it reports nothing, read the tail of run://{run_id}/logs "
-            "and say the run looks healthy.\n"
-            "3. If there is an anomaly, explain the likely cause from the evidence (which metric, which "
-            "step, how far from baseline) and what changed around that step.\n"
+            "2. Call diagnose_run. It names the failure class, the onset step, the evidence and the "
+            "recommended action. Call detect_anomalies for the last healthy checkpoint.\n"
+            "3. If the run is healthy, say so. Otherwise explain the cause from the evidence (which "
+            "metric, which step, how far from baseline) and what changed around that step.\n"
             "4. Propose a recovery: which checkpoint to resume from and which hyperparameters to change. "
             "If the run used a paid resource class, call estimate_cost for the recovery too. "
             "Ask before calling rollback_run."

@@ -22,6 +22,7 @@ TOOLS = {
     "cancel_run",
     "query_metrics",
     "detect_anomalies",
+    "diagnose_run",
     "rollback_run",
     "estimate_cost",
     "get_budget",

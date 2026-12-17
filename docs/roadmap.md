@@ -62,11 +62,16 @@ What changed from the plan while building it:
 
 ### Phase 3: Train the diagnostician (weeks 5 to 6, about $9.50 of API credit)
 
-- [ ] About 300 fault-injected runs, about 2,000 labelled windows
-- [ ] Teacher rationales through the batch API
-- [ ] QLoRA on Kaggle, GGUF, Ollama
-- [ ] `diagnose_run`
-- [ ] Diagnosis evals against base 3B, Haiku and Sonnet
+- [x] About 300 fault-injected runs, about 2,000 labelled windows (300 runs, 1,983 windows)
+- [x] Teacher rationales through the batch API: the script, with a hard spend cap and resume
+- [ ] Teacher run itself (paid, on your own Anthropic account)
+- [x] QLoRA training script and Kaggle notebook, GGUF export, Ollama Modelfile
+- [ ] Fine-tune run on Kaggle and `ollama create`
+- [x] `diagnose_run`, with the rules as fallback
+- [x] Eval harness; rules baseline scored (100% class accuracy, 93.6% onset)
+- [ ] Diagnosis evals against base 3B, the fine-tuned 3B, Haiku and Sonnet
+
+What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. The rules diagnoser turned out to be perfect on this test set, which says more about how clean synthetic faults are than about the rules. Phase 5's scenarios should include messier failures, where a model has room to beat them.
 
 ### Phase 4: Real GPU (week 7, about $2.40 of a $5 deposit)
 

@@ -1,0 +1,212 @@
+"""Training targets for labelled windows.
+
+The label (failure class and onset step) always comes from the fault injector.
+This module writes a plain, grounded explanation from what the window shows,
+so the dataset is usable without any API spend. The teacher step can later
+replace the evidence and wording with richer text, but never the label.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Sequence
+
+from .schema import ACTION_FOR, Diagnosis, DiagnosisInput, FailureClass, MetricRow
+
+NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:e[-+]?\d+)?|nan|inf")
+
+
+def parse_cell(cell: str) -> tuple[float | None, float | None]:
+    """'3.91 (4.2)' -> (3.91, 4.2); 'nan' -> (nan, nan); '0.003..0.24' -> (0.003, 0.24); '-' -> (None, None)."""
+    cell = cell.split(",")[0].strip()
+    if cell in ("-", ""):
+        return None, None
+    if cell in ("nan", "inf", "-inf"):
+        v = float(cell)
+        return v, v
+    if ".." in cell:
+        lo, hi = cell.split("..")
+        return float(lo), float(hi)
+    m = re.match(r"^(\S+)(?: \((\S+)\))?$", cell)
+    if not m:
+        return None, None
+    mean = float(m.group(1))
+    return mean, float(m.group(2)) if m.group(2) else mean
+
+
+def _first_row(rows: Sequence[MetricRow], pred) -> MetricRow | None:
+    return next((r for r in rows if pred(r)), None)
+
+
+def _log(inp: DiagnosisInput, needle: str) -> str | None:
+    return next((line for line in inp.log_tail if needle in line), None)
+
+
+def _last_checkpoint_before(inp: DiagnosisInput, step: int | None) -> int | None:
+    if step is None:
+        return None
+    seen = [int(m.group(1)) for line in inp.log_tail if (m := re.match(r"checkpoint step (\d+)", line))]
+    before = [s for s in seen if s < step]
+    if before:
+        return max(before)
+    every = inp.config.get("checkpoint_every")
+    if isinstance(every, int) and every > 0:
+        k = ((step - 1) // every) * every
+        return k or None
+    return None
+
+
+def _rollback(inp: DiagnosisInput, onset: int | None) -> str:
+    ck = _last_checkpoint_before(inp, onset)
+    return f"the checkpoint at step {ck}" if ck else "the newest checkpoint saved before the failure"
+
+
+def _loss_trend(inp: DiagnosisInput) -> str | None:
+    rows = [r for r in inp.summary if parse_cell(r.loss)[0] is not None]
+    if len(rows) < 2:
+        return None
+    a, b = rows[0], rows[-1]
+    start, end = parse_cell(a.loss)[0], parse_cell(b.loss)[0]
+    return f"loss went from {start:.4g} in steps {a.steps} to {end:.4g} in steps {b.steps}"
+
+
+def template(inp: DiagnosisInput, failure_class: FailureClass, onset_step: int | None) -> Diagnosis:
+    """A grounded diagnosis for a window whose true class and onset are known."""
+    lr_cfg = inp.config.get("lr")
+    ev: list[str] = []
+    strong = False
+    cause = ""
+    todo = ""
+
+    if failure_class == "healthy":
+        if trend := _loss_trend(inp):
+            ev.append(trend)
+        if not inp.flags:
+            ev.append(f"the detector raised no flags over steps {inp.observed_steps}")
+        else:
+            ev.append(f"the only detector flag is not backed by the loss: {inp.flags[0]}")
+        if not any("rror" in line for line in inp.log_tail):
+            ev.append(f"no errors in the log up to step {inp.observed_steps.split('-')[-1]}")
+        strong = not inp.flags
+        cause = "Training is progressing normally; loss is finite and nothing in the logs points to a fault."
+        todo = "Keep the run going and check it again later."
+
+    elif failure_class == "lr_spike":
+        row = _first_row(inp.summary, lambda r: lr_cfg and (parse_cell(r.lr)[1] or 0) > lr_cfg * 1.5)
+        if row:
+            hi = parse_cell(row.lr)[1] or 0
+            ev.append(f"lr reaches {hi:.4g} in steps {row.steps}, against a configured {lr_cfg}")
+            cause = (
+                f"The learning rate jumped to about {hi / lr_cfg:.0f}x its configured value, "
+                "which destabilises the optimiser."
+            )
+            strong = True
+        else:
+            cause = "The learning rate rose far above its configured value."
+        ev += [f"the detector noted: {f}" for f in inp.flags[:1]]
+        todo = (
+            f"Roll back to {_rollback(inp, onset_step)} and relaunch with the configured lr, "
+            "checking the schedule for the bug."
+        )
+
+    elif failure_class == "nan_loss":
+        row = _first_row(inp.summary, lambda r: "nan" in r.loss or "inf" in r.loss or "non-finite" in r.loss)
+        if row:
+            ev.append(f"loss is {row.loss} in steps {row.steps}")
+            strong = True
+        ev += [f"the detector noted: {f}" for f in inp.flags if "became" in f][:1]
+        cause = "The loss overflowed to Inf or NaN, and the bad gradients poisoned the weights."
+        todo = (
+            f"Roll back to {_rollback(inp, onset_step)} and relaunch with gradient clipping or loss scaling, "
+            "and a lower lr if the overflow repeats."
+        )
+
+    elif failure_class == "data_stall":
+        if line := _log(inp, "waiting for shard"):
+            ev.append(f"log: {line}")
+            strong = True
+        slow = max(inp.summary, key=lambda r: parse_cell(r.step_ms)[1] or 0, default=None)
+        if slow and (parse_cell(slow.step_ms)[1] or 0) > 0:
+            ev.append(f"step time peaks at {parse_cell(slow.step_ms)[1]:.4g} ms in steps {slow.steps}")
+        if inp.seconds_since_last_metric:
+            ev.append(f"no metrics for {inp.seconds_since_last_metric:.0f} s")
+        cause = "The data loader blocked waiting for input, so the step did no training while the clock ran."
+        todo = "Check the data source and loader workers; the model state is fine, so no rollback is needed."
+
+    elif failure_class == "oom":
+        if line := _log(inp, "out of memory"):
+            ev.append(f"log: {line}")
+            strong = True
+        if inp.exit_code is not None:
+            ev.append(f"the job exited with code {inp.exit_code}")
+        cause = "The process ran out of memory and died."
+        todo = (
+            f"Resume from {_rollback(inp, onset_step)} with a smaller batch_size or block_size, "
+            "or move to a class with more memory."
+        )
+
+    elif failure_class == "bad_shard":
+        rows = [r for r in inp.summary if parse_cell(r.loss)[0] is not None]
+        peak_i = max(range(len(rows)), key=lambda i: parse_cell(rows[i].loss)[1] or 0, default=None)
+        if peak_i is not None and peak_i > 0:
+            before, peak = rows[peak_i - 1], rows[peak_i]
+            ev.append(
+                f"loss rose from {parse_cell(before.loss)[0]:.4g} in steps {before.steps} "
+                f"to a peak of {parse_cell(peak.loss)[1]:.4g} in steps {peak.steps}"
+            )
+        if row := _first_row(inp.summary, lambda r: lr_cfg is not None and (parse_cell(r.lr)[1] or 0) <= lr_cfg * 1.01):
+            ev.append(f"lr stays at {row.lr}, so the optimiser settings did not change")
+        ev += [f"the detector noted: {f}" for f in inp.flags[:1]]
+        strong = bool(inp.flags)
+        cause = (
+            "A stretch of corrupt or garbage batches drove the loss up while lr and the model settings stayed the same."
+        )
+        todo = f"Roll back to {_rollback(inp, onset_step)} and skip or fix the bad data before relaunching."
+
+    elif failure_class == "preemption":
+        if line := _log(inp, "termination notice"):
+            ev.append(f"log: {line}")
+            strong = True
+        if inp.exit_code is not None:
+            ev.append(f"the job exited with code {inp.exit_code} (SIGTERM)")
+        if line := _log(inp, "saving a checkpoint"):
+            ev.append(f"log: {line}")
+        cause = (
+            "The job was terminated from outside, as when a spot instance is reclaimed; "
+            "it saved a checkpoint on the way out."
+        )
+        todo = "Relaunch from the newest checkpoint with the same config; nothing in the run itself needs fixing."
+
+    if not ev:
+        ev.append(f"observed steps {inp.observed_steps}")
+    return Diagnosis(
+        failure_class=failure_class,
+        onset_step=None if failure_class == "healthy" else onset_step,
+        evidence=ev[:4],
+        root_cause=cause,
+        action=ACTION_FOR[failure_class],
+        recommended_action=todo,
+        confidence=0.9 if strong else 0.7,
+    )
+
+
+def numbers(text: str) -> set[str]:
+    return set(NUMBER.findall(text.lower()))
+
+
+def grounded(evidence: Sequence[str], rendered_input: str) -> bool:
+    """Every evidence line cites at least one number that appears in the input."""
+    available = numbers(rendered_input)
+
+    def norm(tok: str) -> set[str]:
+        out = {tok}
+        try:
+            f = float(tok)
+            if math.isfinite(f):
+                out |= {f"{f:.4g}", f"{f:.3g}", f"{f:g}", str(int(f)) if f.is_integer() else tok}
+        except ValueError:
+            pass
+        return out
+
+    return all(any(norm(t) & available for t in numbers(e)) for e in evidence)

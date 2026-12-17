@@ -21,7 +21,7 @@ The end goal: the diagnosis model in step 4 is trained by gpuops itself, through
 | 0. Skeleton | MCP server on stdio, Postgres, checkpoint store, tiny GPT job, launch / get / list / cancel | Done |
 | 1. See and recover | Metric ingest, log and metric resources with cursors, `subscriptions/listen`, checkpoints with lineage, fault injector, deterministic detector, `rollback_run` | Done, except multi-pod `gloo` runs and the hung-rank fault |
 | 2. Real infra | Sign-in with OAuth scopes, budget ledger, `estimate_cost`, single-use spend approval via MRTR, time caps, tasks extension, per-team Kueue queues | Done, except a live Kueue check and a load-balanced 2-replica deploy |
-| 3. Train the diagnostician | Labelled fault windows, QLoRA on a 3B model, served on Ollama, `diagnose_run` | Next |
+| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, QLoRA notebook, Ollama serving, `diagnose_run`, evals | Built and baseline scored. The paid teacher run and the GPU fine-tune are yours to start (see below) |
 | 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel | Planned |
 | 5. Prove it | Agent scenarios, traces and dashboards, numbers in this README | Planned |
 
@@ -37,6 +37,20 @@ What Phase 2 proves, in `tests/test_budget.py`, `tests/test_mcp_auth.py`, `tests
 - A hung run is stopped at its time cap and charged no more than the cap. Finished runs are charged their real time, once, even with every replica settling.
 - Tokens from a real Keycloak decide what each user sees: a read-only token never even lists `launch_run`, Keycloak only grants `gpu:spend` to users with the role, and one user's runs are invisible to another.
 - A client that declares the tasks extension gets `launch_run` back as a task it can poll and cancel, and other users cannot read it.
+
+What Phase 3 has so far, in `src/gpuops/diagnose/` and `tests/test_diagnose.py`:
+
+- 300 real runs of the tiny GPT job, each with a randomized config and one of six injected faults (or none), cut into 1,983 windows a monitor would actually see: mid-run, at the end, and just as a job dies. Labels come from the fault injector, never from a model, and a window only counts as faulty once the fault is visible in it. Train, val and test are split by run, so no run leaks across splits.
+- `diagnose_run` names the failure class, the step it started, evidence quoted from the run's own numbers, and one action. It is served by the rules today, or by the fine-tuned model on Ollama with `GPUOPS_DIAGNOSER=ollama`. If the model is down, returns invalid JSON, pairs a class with the wrong action, or cites a number that is not in the run, the rules answer instead and the reply says why.
+- The rules score 100% class accuracy and 93.6% onset accuracy on the 197 held-out test windows. That is the bar the 3B model has to meet, and an honest warning: on clean synthetic faults, rules are hard to beat. The model's job is to match them while writing explanations, and to cope with runs messier than these.
+
+| Diagnoser | Test windows | Valid JSON | Class accuracy | Macro-F1 | Right action | Onset within 5% | Evidence grounded | Cost |
+|---|---|---|---|---|---|---|---|---|
+| Rules | 197 | 100% | 100% | 1.000 | 100% | 93.6% | 100% | free |
+| Llama 3.2 3B, base | | | | | | | | not run yet |
+| Llama 3.2 3B, fine-tuned | | | | | | | | not run yet |
+| Claude Haiku 5.5 | | | | | | | | not run yet |
+| Claude Sonnet 5.5 | | | | | | | | not run yet |
 
 ## Quickstart
 
@@ -78,6 +92,7 @@ By default gpuops keeps its state in `.gpuops/` (SQLite, local checkpoints) and 
 | `cancel_run` | SIGTERM to the job, which saves a checkpoint on the way out. |
 | `query_metrics` | Step-indexed series, paged. NaN and Inf come back as strings. |
 | `detect_anomalies` | NaN/Inf, loss spikes and divergence, gradient spikes, throughput drops, stalls, plus the last healthy checkpoint. |
+| `diagnose_run` | Failure class, onset step, evidence and the one recovery action. Read-only. |
 | `rollback_run` | Child run from a healthy checkpoint with changed hyperparameters. The parent is never modified. |
 | `estimate_cost` | Expected and worst-case cost of a run on a machine type, and whether it fits your budget. |
 | `get_budget` | Your limit, what you have spent and what running jobs are holding. |
@@ -96,7 +111,7 @@ By default gpuops keeps its state in `.gpuops/` (SQLite, local checkpoints) and 
 
 Metric resources can be watched with `subscriptions/listen`; the server pushes `resources/updated` whenever the job reports new points.
 
-**Prompts.** `triage-run` walks an agent through status, detection, cause and a proposed recovery, and asks before rolling back.
+**Prompts.** `triage-run` walks an agent through status, diagnosis, cause and a proposed recovery, and asks before rolling back.
 
 **Tasks.** Clients that declare the `io.modelcontextprotocol/tasks` extension get `launch_run` and `rollback_run` back as tasks (`tasks/get`, `tasks/cancel`, `tasks/update`). Task ids are random, stored in the database so any replica can answer, tied to the user who made them, and kept for 7 days. Clients that do not declare it get the plain result, as before.
 
@@ -184,7 +199,7 @@ Design choices worth calling out:
 
 - **No in-memory state.** Runs, metrics, checkpoints, budgets, tasks and used approvals live in the database; run status is reconciled from the backend on every read. Any replica can answer any request, which is what the stateless 2026-07-28 transport wants. Replicas share `GPUOPS_STATE_KEYS` so an approval asked by one can be finished on another.
 - **Jobs never hold database credentials.** They report through the ingest API with a per-run HMAC token that can write to their own run and nothing else. Checkpoint URIs outside the run's own prefix are rejected.
-- **Detection is statistics, diagnosis is the model.** Rolling median and MAD z-scores, NaN checks, throughput and stall checks. Cheap, explainable and unit-tested. The language model only explains what the detector found.
+- **Detection is statistics, diagnosis is the model.** Rolling median and MAD z-scores, NaN checks, throughput and stall checks. Cheap, explainable and unit-tested. The language model reads the detector's findings with the metrics and logs, and its answer is only used if it holds up against them; otherwise the rules answer.
 - **Rollback never mutates a run.** It starts a child from a checkpoint, linked by lineage, so every recovery is auditable. Architecture fields cannot change on rollback because the checkpoint fixes them.
 - **The agent never touches the cluster.** gpuops uses its own ServiceAccount, limited to managing Jobs in one namespace (`deploy/k8s/gpuops.yaml`). Job pods do not mount a service account token.
 - **Sampling and logging are not used.** Both are deprecated in 2026-07-28. Logs go to stderr and, from Phase 5, OpenTelemetry.
@@ -213,8 +228,57 @@ Design choices worth calling out:
 | `GPUOPS_DEFAULT_BUDGET_USD` | `5` | each user's limit until an admin sets one |
 | `GPUOPS_APPROVAL_USD` | `0` | worst-case cost above which the user is asked; 0 asks for every paid run |
 | `GPUOPS_SWEEP_SECONDS` | `15` | how often each replica checks time caps and settles costs |
+| `GPUOPS_DIAGNOSER` | `rules` | `rules`, or `ollama` for the fine-tuned model with the rules as fallback |
+| `GPUOPS_OLLAMA_URL` | `http://127.0.0.1:11434` | |
+| `GPUOPS_OLLAMA_MODEL` | `gpuops-diagnose` | the name you gave `ollama create` |
+| `GPUOPS_OLLAMA_TIMEOUT` | `60` | seconds before the rules answer instead |
 
 In HTTP mode (`gpuops serve --transport http`) the ingest API is served on the same port as `/mcp`.
+
+## Training the diagnostician
+
+Everything up to the paid and GPU steps is in the repo and reproducible for free:
+
+```bash
+python -m gpuops.diagnose.dataset generate --out data/diagnosis   # 300 runs, about 30 minutes on 4 CPU cores
+python -m gpuops.diagnose.dataset windows --out data/diagnosis    # labelled windows and manifest.json
+python -m gpuops.diagnose.evals run --backend rules                # the baseline
+python -m gpuops.diagnose.teacher plan                             # free: what the teacher step would cost
+```
+
+The committed `data/diagnosis/` already holds the runs, windows and manifest (with sha256 of each file), so you can skip straight to the next part.
+
+**1. Teacher rationales (paid, about $8).** Claude Opus 5.5 rewrites the evidence and explanation for each train and val window, through the Batches API at half price. It is told the true class and onset and never changes them. Every answer is checked: valid JSON, 1 to 4 evidence lines, each quoting a number that is in the window. Failures keep the plain template text.
+
+```bash
+pip install -e ".[teacher]"
+ant auth login                       # or set ANTHROPIC_API_KEY in your own shell
+python -m gpuops.diagnose.teacher run --max-usd 8.00
+```
+
+The cap is hard: a batch is only sent if its worst case (every answer using all its tokens) fits in what is left after the real cost of earlier batches, and an interrupted run resumes without paying twice. Failure windows go first, so if the cap is reached the windows left on template text are healthy ones. Commit `data/diagnosis/teacher/rationales.jsonl` afterwards so the notebook can use it.
+
+**2. Fine-tune (free, Kaggle).** Open `training/qlora_kaggle.ipynb` on Kaggle with a T4, add your Hugging Face token as the `HF_TOKEN` secret after accepting the Llama 3.2 license, and run it. It builds the SFT files, trains a rank-16 QLoRA adapter for 2 epochs with the loss on the answer only, scores the merged model on test windows, and writes a q8_0 GGUF. `training/sft.py` is the same training code for any CUDA machine.
+
+**3. Serve.** Put the GGUF next to `deploy/ollama/Modelfile`, then:
+
+```bash
+ollama create gpuops-diagnose -f deploy/ollama/Modelfile
+GPUOPS_DIAGNOSER=ollama gpuops serve
+```
+
+**4. Score.** Every backend gets the same prompt and the same windows:
+
+```bash
+ollama pull llama3.2:3b
+python -m gpuops.diagnose.evals run --backend ollama:llama3.2:3b          # base model, free
+python -m gpuops.diagnose.evals run --backend ollama:gpuops-diagnose      # fine-tuned, free
+python -m gpuops.diagnose.evals run --backend anthropic:claude-haiku-5-5 --max-usd 0.25
+python -m gpuops.diagnose.evals run --backend anthropic:claude-sonnet-5-5 --max-usd 1.25
+python -m gpuops.diagnose.evals report
+```
+
+The two hosted evals add at most $1.50, keeping all of Phase 3 inside $9.50. They run at low effort with structured outputs and no fallback model, so a refusal counts as a miss rather than being answered by another model.
 
 ## Running on Kubernetes (k3d)
 
@@ -238,6 +302,7 @@ Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifac
 - `tasks/update` accepts and ignores input, because a run never waits for input once it has started.
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
 - Kubernetes logs are read whole and then paged; fine for small jobs, to be replaced by archived logs in object storage.
+- The diagnosis data is synthetic: six injected faults on one tiny model. The training notebook has been run end to end on the CPU with a tiny stand-in model to check the code path, but not yet on Kaggle with Llama 3.2.
 
 ## Cost
 

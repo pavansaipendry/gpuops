@@ -9,3 +9,12 @@ build/
 .gpuops/
 *.db
 .env
+
+# Phase 3: rebuilt from data/diagnosis/windows.jsonl.gz, or private to whoever ran them
+data/diagnosis/sft/
+data/diagnosis/teacher/*
+!data/diagnosis/teacher/rationales.jsonl
+data/diagnosis/evals/*.answers.jsonl
+data/diagnosis/evals/*.state.json
+training/out/
+*.gguf

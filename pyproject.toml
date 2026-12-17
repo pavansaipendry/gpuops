@@ -21,6 +21,8 @@ postgres = ["psycopg[binary]>=3.2"]
 kubernetes = ["kubernetes>=31"]
 s3 = ["boto3>=1.35"]
 job = ["torch>=2.4", "httpx>=0.27"]
+teacher = ["anthropic>=2.0"]
+train = ["torch>=2.4", "transformers>=5.0", "trl>=1.20", "peft>=0.22", "datasets>=3", "accelerate>=1.0", "bitsandbytes>=0.45"]
 dev = ["pytest>=8", "ruff>=0.6", "boto3>=1.35", "moto[s3]>=5"]
 
 [project.scripts]
@@ -48,3 +50,7 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Notebook cells hold long shell commands.
+"*.ipynb" = ["E501"]

@@ -17,6 +17,11 @@ from .backends import Backend, BackendError, JobSpec, JobState
 from .budget import BudgetError, Ledger, estimate, load_price_book
 from .config import Settings
 from .detect import DetectorConfig, detect, first_bad_step
+from .diagnose.ollama import Diagnoser, DiagnoserError, OllamaDiagnoser
+from .diagnose.rules import RuleDiagnoser
+from .diagnose.schema import ACTION_FOR, DiagnosisInput, DiagnosisResult
+from .diagnose.targets import grounded
+from .diagnose.window import build_input, render
 from .models import (
     Budget,
     Checkpoint,
@@ -42,6 +47,8 @@ from .tokens import ingest_token
 ROLLBACK_OVERRIDABLE = {"lr", "batch_size", "grad_clip", "weight_decay", "max_steps", "checkpoint_every", "seed"}
 
 PREEMPTED_EXIT = 143  # 128 + SIGTERM
+DIAGNOSIS_METRICS = ("loss", "grad_norm", "lr", "step_time", "tokens_per_sec")
+MAX_DIAGNOSIS_LOG_LINES = 50_000
 
 
 class ServiceError(ValueError):
@@ -64,6 +71,14 @@ class RunService:
         self.detector = DetectorConfig(stall_seconds=settings.stall_seconds)
         self.prices = load_price_book(settings.price_book)
         self.ledger = Ledger(store.db, settings.default_budget_usd)
+        self.rules = RuleDiagnoser()
+        self.diagnoser: Diagnoser | None = None
+        if settings.diagnoser == "ollama":
+            self.diagnoser = OllamaDiagnoser(
+                settings.ollama_model, settings.ollama_url, timeout=settings.ollama_timeout
+            )
+        elif settings.diagnoser != "rules":
+            raise ValueError(f"unknown diagnoser {settings.diagnoser!r}; use 'rules' or 'ollama'")
 
     # -- access ----------------------------------------------------------------
 
@@ -383,6 +398,66 @@ class RunService:
             first_bad_step=bad,
             anomalies=anomalies,
             last_healthy_checkpoint=healthy_ckpt,
+        )
+
+    # -- diagnosis -------------------------------------------------------------
+
+    def diagnosis_input(self, run_id: str, caller: Principal = LOCAL) -> DiagnosisInput:
+        """The same window the diagnostician was trained on, built from this run's live history."""
+        self._owned(run_id, caller)
+        run = self.reconcile(run_id)
+        metrics = {k: self._series(run_id, k) for k in DIAGNOSIS_METRICS}
+        lines: list[str] = []
+        since = 0
+        while len(lines) < MAX_DIAGNOSIS_LOG_LINES:
+            page = self.logs(run_id, since=since, limit=1000, caller=caller)
+            lines += page.lines
+            if page.eof or not page.lines:
+                break
+            since = page.next_since
+        idle = None
+        if run.status == RunStatus.RUNNING:
+            idle = time.time() - (run.last_metric_at or run.started_at or run.created_at)
+        return build_input(
+            run_id=run_id,
+            status=run.status.value,
+            exit_code=run.exit_code,
+            config=run.config.model_dump(),
+            metrics=metrics,
+            logs=lines,
+            seconds_since_last_metric=idle,
+        )
+
+    def diagnose(self, run_id: str, caller: Principal = LOCAL) -> DiagnosisResult:
+        """Classify what went wrong and recommend one action. The model answers when one is
+        configured; the rules answer when it fails, returns invalid JSON or cites evidence
+        that is not in the run's own numbers."""
+        inp = self.diagnosis_input(run_id, caller)
+        start = time.perf_counter()
+        fallback = None
+        if self.diagnoser is not None:
+            try:
+                diagnosis = self.diagnoser.diagnose(inp)
+            except DiagnoserError as exc:
+                fallback = str(exc)
+            else:
+                if diagnosis.action != ACTION_FOR[diagnosis.failure_class]:
+                    fallback = f"the model paired {diagnosis.failure_class} with the wrong action"
+                elif grounded(diagnosis.evidence, render(inp)):
+                    return DiagnosisResult(
+                        run_id=run_id,
+                        diagnosis=diagnosis,
+                        diagnosed_by=self.diagnoser.name,
+                        latency_ms=(time.perf_counter() - start) * 1000,
+                    )
+                else:
+                    fallback = "the model cited evidence that is not in the run's history"
+        return DiagnosisResult(
+            run_id=run_id,
+            diagnosis=self.rules.diagnose(inp),
+            diagnosed_by=self.rules.name,
+            fallback_reason=fallback,
+            latency_ms=(time.perf_counter() - start) * 1000,
         )
 
     def _last_healthy_checkpoint(self, run_id: str, bad_step: int | None) -> Checkpoint | None:

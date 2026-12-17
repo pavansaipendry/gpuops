@@ -84,6 +84,16 @@ class Settings:
     sweep_seconds: float = 15.0
     """How often a serving process reconciles active runs, enforcing time caps and settling costs."""
 
+    # -- Phase 3: diagnosis ---------------------------------------------------------------
+
+    diagnoser: str = "rules"
+    """Who answers `diagnose_run`: `rules` (deterministic) or `ollama` (the fine-tuned model,
+    falling back to the rules whenever it cannot give a valid, grounded answer)."""
+
+    ollama_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "gpuops-diagnose"
+    ollama_timeout: float = 60.0
+
     @classmethod
     def from_env(cls) -> Settings:
         kwargs: dict[str, object] = {
@@ -111,6 +121,10 @@ class Settings:
             default_budget_usd=float(_env("GPUOPS_DEFAULT_BUDGET_USD", str(cls.default_budget_usd))),
             approval_usd=float(_env("GPUOPS_APPROVAL_USD", str(cls.approval_usd))),
             sweep_seconds=float(_env("GPUOPS_SWEEP_SECONDS", str(cls.sweep_seconds))),
+            diagnoser=_env("GPUOPS_DIAGNOSER", cls.diagnoser),
+            ollama_url=_env("GPUOPS_OLLAMA_URL", cls.ollama_url),
+            ollama_model=_env("GPUOPS_OLLAMA_MODEL", cls.ollama_model),
+            ollama_timeout=float(_env("GPUOPS_OLLAMA_TIMEOUT", str(cls.ollama_timeout))),
         )
         if secret := os.environ.get("GPUOPS_INGEST_SECRET"):
             kwargs["ingest_secret"] = secret

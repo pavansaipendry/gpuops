@@ -1,0 +1,257 @@
+"""Score diagnosers on the held-out test windows.
+
+    python -m gpuops.diagnose.evals run --backend rules                       # free
+    python -m gpuops.diagnose.evals run --backend ollama:llama3.2:3b          # free, local: the base 3B model
+    python -m gpuops.diagnose.evals run --backend ollama:gpuops-diag          # free, local: the fine-tuned model
+    python -m gpuops.diagnose.evals run --backend anthropic:claude-haiku-5-5 --max-usd 0.25   # paid, your credentials
+    python -m gpuops.diagnose.evals report                                     # table of everything scored so far
+
+Every backend gets the same system prompt and the same rendered window. Hosted
+models go through the Batches API under a hard cap (see gpuops.diagnose.batch)
+with structured outputs, and with no refusal fallback: an eval scores one model,
+so a refusal counts as a miss rather than being answered by a different model.
+
+Metrics:
+- valid: share of answers that parse into a Diagnosis.
+- accuracy and macro-F1 over the 7 failure classes (an invalid answer is wrong).
+- action: share with the right next action.
+- onset: among correct non-healthy answers, share whose onset step is within
+  max(3, 5% of the true step) of the truth.
+- grounded: share of valid answers whose every evidence line cites a number
+  that is actually in the input.
+- latency: median and p95 per answer, for local backends.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from .batch import CappedBatchRunner, CapReached, Item, plan, usage_usd
+from .dataset import read_jsonl
+from .ollama import DiagnoserError, OllamaDiagnoser
+from .rules import RuleDiagnoser
+from .schema import ACTION_FOR, FAILURE_CLASSES, Diagnosis, DiagnosisInput, diagnosis_json_schema
+from .targets import grounded
+from .window import SYSTEM_PROMPT, render
+
+ANTHROPIC_MAX_TOKENS = 4000
+
+
+def test_rows(data: Path, split: str = "test", limit: int | None = None) -> list[dict[str, Any]]:
+    return [r for r in read_jsonl(data / "windows.jsonl.gz") if r["split"] == split][:limit]
+
+
+def slug(backend: str) -> str:
+    return backend.replace(":", "_").replace("/", "_")
+
+
+# -- predicting ----------------------------------------------------------------------
+
+
+def predict_local(backend: str, rows: list[dict[str, Any]], ollama_url: str) -> list[dict[str, Any]]:
+    if backend == "rules":
+        diagnoser: Any = RuleDiagnoser()
+    elif backend.startswith("ollama:"):
+        diagnoser = OllamaDiagnoser(backend.removeprefix("ollama:"), ollama_url)
+    else:
+        raise ValueError(f"unknown backend {backend}")
+    preds = []
+    for i, row in enumerate(rows, 1):
+        inp = DiagnosisInput.model_validate(row["input"])
+        t0 = time.perf_counter()
+        try:
+            d = diagnoser.diagnose(inp)
+            pred: dict[str, Any] = {"id": row["id"], "ok": True, "diagnosis": d.model_dump()}
+        except DiagnoserError as exc:
+            pred = {"id": row["id"], "ok": False, "error": str(exc)}
+        pred["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        preds.append(pred)
+        if i % 25 == 0:
+            print(f"  {i}/{len(rows)}", flush=True)
+    return preds
+
+
+def anthropic_item(row: dict[str, Any], model: str, effort: str) -> Item:
+    inp = DiagnosisInput.model_validate(row["input"])
+    return Item(
+        custom_id=row["id"].replace(":", "__"),
+        params={
+            "model": model,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "system": SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": render(inp)}],
+            "output_config": {"effort": effort, "format": {"type": "json_schema", "schema": diagnosis_json_schema()}},
+        },
+    )
+
+
+def parse_answer(answer: dict[str, Any] | None) -> tuple[Diagnosis | None, str | None]:
+    if answer is None:
+        return None, "no answer"
+    if answer["type"] != "succeeded":
+        return None, answer.get("error") or answer["type"]
+    if answer.get("stop_reason") in ("refusal", "max_tokens"):
+        return None, answer["stop_reason"]
+    try:
+        return Diagnosis.model_validate_json(answer["text"]), None
+    except ValidationError as exc:
+        return None, f"invalid: {exc.errors()[0]['msg']}"
+
+
+# -- scoring -------------------------------------------------------------------------
+
+
+def score(rows: list[dict[str, Any]], preds: list[dict[str, Any]]) -> dict[str, Any]:
+    by_id = {p["id"]: p for p in preds}
+    n = len(rows)
+    tp = dict.fromkeys(FAILURE_CLASSES, 0)
+    fp = dict.fromkeys(FAILURE_CLASSES, 0)
+    fn = dict.fromkeys(FAILURE_CLASSES, 0)
+    valid = correct = action_ok = onset_ok = onset_n = grounded_n = 0
+    for row in rows:
+        gold = row["label"]["failure_class"]
+        p = by_id.get(row["id"])
+        d = Diagnosis.model_validate(p["diagnosis"]) if p and p.get("ok") else None
+        if d is None:
+            fn[gold] += 1
+            continue
+        valid += 1
+        if grounded(d.evidence, render(DiagnosisInput.model_validate(row["input"]))):
+            grounded_n += 1
+        if d.action == ACTION_FOR[gold]:
+            action_ok += 1
+        if d.failure_class == gold:
+            correct += 1
+            tp[gold] += 1
+            if gold != "healthy":
+                onset_n += 1
+                truth = row["label"]["onset_step"]
+                if d.onset_step is not None and abs(d.onset_step - truth) <= max(3, 0.05 * truth):
+                    onset_ok += 1
+        else:
+            fp[d.failure_class] += 1
+            fn[gold] += 1
+    per_class = {}
+    for c in FAILURE_CLASSES:
+        prec = tp[c] / (tp[c] + fp[c]) if tp[c] + fp[c] else 0.0
+        rec = tp[c] / (tp[c] + fn[c]) if tp[c] + fn[c] else 0.0
+        f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
+        per_class[c] = {
+            "precision": round(prec, 3),
+            "recall": round(rec, 3),
+            "f1": round(f1, 3),
+            "support": tp[c] + fn[c],
+        }
+    present = [c for c in FAILURE_CLASSES if per_class[c]["support"]]
+    lat = sorted(p["latency_ms"] for p in preds if p.get("latency_ms") is not None)
+    return {
+        "n": n,
+        "valid": round(valid / n, 3) if n else 0.0,
+        "accuracy": round(correct / n, 3) if n else 0.0,
+        "macro_f1": round(statistics.fmean(per_class[c]["f1"] for c in present), 3) if present else 0.0,
+        "action": round(action_ok / n, 3) if n else 0.0,
+        "onset": round(onset_ok / onset_n, 3) if onset_n else None,
+        "grounded": round(grounded_n / valid, 3) if valid else None,
+        "latency_ms_p50": round(statistics.median(lat), 1) if lat else None,
+        "latency_ms_p95": round(lat[min(len(lat) - 1, int(0.95 * len(lat)))], 1) if lat else None,
+        "per_class": per_class,
+    }
+
+
+# -- report --------------------------------------------------------------------------
+
+
+def report(results: Path) -> str:
+    rows = []
+    for f in sorted(results.glob("*.score.json")):
+        rows.append(json.loads(f.read_text()))
+    head = (
+        "| Backend | n | Valid JSON | Accuracy | Macro-F1 | Right action | Onset | Grounded | p50 ms | Cost |\n"
+        "|---|---|---|---|---|---|---|---|---|---|"
+    )
+    lines = [head]
+    for r in rows:
+        s = r["score"]
+
+        def pct(x: float | None) -> str:
+            return "-" if x is None else f"{x * 100:.1f}%"
+
+        cost = "free" if r.get("cost_usd") is None else f"${r['cost_usd']:.2f}"
+        lines.append(
+            f"| {r['backend']} | {s['n']} | {pct(s['valid'])} | {pct(s['accuracy'])} | {s['macro_f1']:.3f} | "
+            f"{pct(s['action'])} | {pct(s['onset'])} | {pct(s['grounded'])} | {s['latency_ms_p50'] or '-'} | {cost} |"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--backend", required=True, help="rules | ollama:<model> | anthropic:<model>")
+    r.add_argument("--data", type=Path, default=Path("data/diagnosis"))
+    r.add_argument("--split", default="test")
+    r.add_argument("--limit", type=int, default=None)
+    r.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    r.add_argument("--max-usd", type=float, default=0.25, help="hard cap for anthropic backends (default 0.25)")
+    r.add_argument("--effort", default="low", help="anthropic effort level (default low: this is classification)")
+    r.add_argument("--plan", action="store_true", help="anthropic: print the cost estimate and stop")
+    rep = sub.add_parser("report")
+    rep.add_argument("--data", type=Path, default=Path("data/diagnosis"))
+    args = p.parse_args(argv)
+
+    results = args.data / "evals"
+    results.mkdir(exist_ok=True)
+    if args.cmd == "report":
+        print(report(results))
+        return 0
+
+    rows = test_rows(args.data, args.split, args.limit)
+    cost: float | None = None
+    if args.backend.startswith("anthropic:"):
+        model = args.backend.removeprefix("anthropic:")
+        items = [anthropic_item(row, model, args.effort) for row in rows]
+        if args.plan:
+            pl = plan(items, args.max_usd, 800)
+            print(f"{pl.requests} requests, about ${pl.expected_usd:.2f} expected, ${pl.worst_case_usd:.2f} worst case")
+            return 0
+        import anthropic  # only needed for the paid step
+
+        raw = results / f"{slug(args.backend)}.answers.jsonl"
+        runner = CappedBatchRunner(
+            anthropic.Anthropic(), results / f"{slug(args.backend)}.state.json", raw, max_usd=args.max_usd
+        )
+        try:
+            runner.run(items)
+        except CapReached as exc:
+            print(f"cap reached: {exc}; unsent windows count as misses")
+        answers = {a["custom_id"].replace("__", ":"): a for a in read_jsonl(raw)} if raw.exists() else {}
+        preds = []
+        for row in rows:
+            d, err = parse_answer(answers.get(row["id"]))
+            diag = d.model_dump() if d else None
+            preds.append({"id": row["id"], "ok": d is not None, "diagnosis": diag, "error": err})
+        cost = sum(usage_usd(model, a["usage"]) for a in answers.values() if a.get("usage"))
+    else:
+        preds = predict_local(args.backend, rows, args.ollama_url)
+
+    with (results / f"{slug(args.backend)}.preds.jsonl").open("w") as fh:
+        for pr in preds:
+            fh.write(json.dumps(pr) + "\n")
+    s = score(rows, preds)
+    out = {"backend": args.backend, "split": args.split, "score": s, "cost_usd": cost}
+    (results / f"{slug(args.backend)}.score.json").write_text(json.dumps(out, indent=2) + "\n")
+    print(json.dumps({k: v for k, v in s.items() if k != "per_class"}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

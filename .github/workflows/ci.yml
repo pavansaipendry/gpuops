@@ -26,8 +26,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev,postgres,kubernetes,s3]"
-      - run: ruff check src tests
-      - run: ruff format --check src tests
+      - run: ruff check src tests training
+      - run: ruff format --check src tests training
       - run: pytest -q -m "not torch"
 
   e2e:

@@ -31,6 +31,7 @@ TOOL_SCOPES: dict[str, str] = {
     "list_runs": READ,
     "query_metrics": READ,
     "detect_anomalies": READ,
+    "diagnose_run": READ,
     "estimate_cost": READ,
     "get_budget": READ,
     "set_budget": ADMIN,

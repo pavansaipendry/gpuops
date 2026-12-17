@@ -1,0 +1,69 @@
+"""The fine-tuned diagnostician, served by Ollama.
+
+Ollama's structured outputs constrain decoding to the Diagnosis JSON schema,
+and pydantic checks the parts a schema cannot (ranges, non-empty evidence).
+Anything that goes wrong raises DiagnoserError so the caller can fall back.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+import httpx
+from pydantic import ValidationError
+
+from .schema import Diagnosis, DiagnosisInput, diagnosis_json_schema
+from .window import SYSTEM_PROMPT, render
+
+
+class DiagnoserError(RuntimeError):
+    pass
+
+
+class Diagnoser(Protocol):
+    name: str
+
+    def diagnose(self, inp: DiagnosisInput) -> Diagnosis: ...
+
+
+class OllamaDiagnoser:
+    def __init__(
+        self,
+        model: str,
+        base_url: str = "http://127.0.0.1:11434",
+        *,
+        timeout: float = 120.0,
+        num_ctx: int = 4096,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.model = model
+        self.name = f"ollama:{model}"
+        self.base_url = base_url.rstrip("/")
+        self.num_ctx = num_ctx
+        self._http = httpx.Client(timeout=timeout, transport=transport)
+
+    def diagnose(self, inp: DiagnosisInput) -> Diagnosis:
+        body = {
+            "model": self.model,
+            "stream": False,
+            "format": diagnosis_json_schema(),
+            "options": {"temperature": 0, "num_ctx": self.num_ctx},
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": render(inp)},
+            ],
+        }
+        try:
+            resp = self._http.post(f"{self.base_url}/api/chat", json=body)
+        except httpx.HTTPError as exc:
+            raise DiagnoserError(f"could not reach Ollama at {self.base_url}: {exc}") from exc
+        if resp.status_code != 200:
+            raise DiagnoserError(f"Ollama answered {resp.status_code}: {resp.text[:200]}")
+        try:
+            content = resp.json()["message"]["content"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DiagnoserError("Ollama's reply had no message content") from exc
+        try:
+            return Diagnosis.model_validate_json(content)
+        except ValidationError as exc:
+            raise DiagnoserError(f"the model's answer did not match the schema: {exc.errors()[0]['msg']}") from exc

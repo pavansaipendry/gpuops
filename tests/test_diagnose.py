@@ -1,0 +1,428 @@
+"""Phase 3: the diagnosis input, labels, rules, teacher plumbing, spend cap and serving."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from gpuops.diagnose import batch, dataset, evals, teacher
+from gpuops.diagnose.ollama import DiagnoserError, OllamaDiagnoser
+from gpuops.diagnose.rules import RuleDiagnoser
+from gpuops.diagnose.schema import ACTION_FOR, FAILURE_CLASSES, Diagnosis, diagnosis_json_schema
+from gpuops.diagnose.targets import grounded, template
+from gpuops.diagnose.window import build_input, render
+
+from .diag_fixtures import CONFIG, EXPECTED, ONSET, history
+
+
+def make_input(kind: str | None, **kw):
+    h = history(kind)
+    status = "succeeded" if h["exit_code"] == 0 else "failed"
+    return build_input(
+        run_id="r1",
+        status=kw.pop("status", status),
+        exit_code=kw.pop("exit_code", h["exit_code"]),
+        config=CONFIG,
+        metrics=h["metrics"],
+        logs=kw.pop("logs", h["logs"]),
+        **kw,
+    )
+
+
+# -- schema --------------------------------------------------------------------------
+
+
+def test_every_class_has_one_action():
+    assert set(ACTION_FOR) == set(FAILURE_CLASSES)
+    assert len(set(ACTION_FOR.values())) == len(FAILURE_CLASSES)
+
+
+def test_json_schema_is_closed_and_lists_every_class():
+    schema = diagnosis_json_schema()
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]["failure_class"]["enum"]) == set(FAILURE_CLASSES)
+    assert set(schema["required"]) == set(schema["properties"])
+
+
+def test_diagnosis_rejects_out_of_range_and_empty_evidence():
+    good = template(make_input("nan"), "nan_loss", ONSET).model_dump()
+    with pytest.raises(ValueError):
+        Diagnosis.model_validate({**good, "confidence": 1.5})
+    with pytest.raises(ValueError):
+        Diagnosis.model_validate({**good, "evidence": ["  "]})
+    assert len(Diagnosis.model_validate({**good, "evidence": ["a 1", "b 2", "c 3", "d 4", "e 5"]}).evidence) == 4
+
+
+# -- the window the model reads ------------------------------------------------------
+
+
+def test_render_is_deterministic_and_compact():
+    a, b = render(make_input("lr_spike")), render(make_input("lr_spike"))
+    assert a == b
+    assert len(a) < 3000  # roughly 1k tokens, well inside a 4k context
+
+
+def test_log_tail_drops_step_lines_and_machine_paths():
+    inp = make_input("preemption")
+    assert not any(line.startswith("step ") for line in inp.log_tail)
+    assert any("ckpt-0000050.pt" in line for line in inp.log_tail)
+    assert not any("scratch-123" in line for line in inp.log_tail)
+
+
+def test_cut_hides_the_future():
+    inp = make_input("nan", until_step=ONSET - 5, status="running", exit_code=None)
+    assert inp.observed_steps.endswith(str(ONSET - 5))
+    assert "nan" not in render(inp).split("recent", 1)[-1]
+    assert RuleDiagnoser().diagnose(inp).failure_class == "healthy"
+
+
+# -- labels ---------------------------------------------------------------------------
+
+
+def test_label_needs_the_fault_to_be_visible():
+    fault = {"kind": "oom", "at_step": 60}
+    assert not dataset._visible(None, 100, [])
+    assert not dataset._visible(fault, 59, ["step 59 loss 1"])
+    assert dataset._visible(fault, 60, [])
+    # A crash shows in the logs before any metric at its step exists.
+    assert dataset._visible(fault, 59, ["MemoryError: out of memory: tried to allocate 2.00 GiB at step 60"])
+
+
+def test_windows_split_by_run_and_never_leak_the_fault():
+    runs = []
+    for i, kind in enumerate([None, "nan", "lr_spike", "oom"] * 5):
+        h = history(kind)
+        lines = [ln for ln in h["logs"]]
+        runs.append(
+            {
+                "run_id": f"run-{i}",
+                "config": CONFIG,
+                "fault": {"kind": kind, "at_step": ONSET} if kind else None,
+                "exit_code": h["exit_code"],
+                "lines": lines,
+            }
+        )
+    rows = list(dataset.build_windows(runs))
+    by_run: dict[str, set[str]] = {}
+    for r in rows:
+        by_run.setdefault(r["run_id"], set()).add(r["split"])
+        assert "fault" not in r["input"] and "at_step" not in json.dumps(r["input"])
+        if r["label"]["failure_class"] == "healthy":
+            assert r["label"]["onset_step"] is None
+    assert all(len(splits) == 1 for splits in by_run.values())
+    assert {s for splits in by_run.values() for s in splits} == {"train", "val", "test"}
+    assert {r["label"]["failure_class"] for r in rows} == {"healthy", "nan_loss", "lr_spike", "oom"}
+
+
+# -- rules and templates -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", list(EXPECTED))
+def test_rules_name_each_class_with_grounded_evidence(kind):
+    inp = make_input(kind)
+    d = RuleDiagnoser().diagnose(inp)
+    assert d.failure_class == EXPECTED[kind]
+    assert d.action == ACTION_FOR[d.failure_class]
+    if kind is None:
+        assert d.onset_step is None
+    else:
+        assert d.onset_step == ONSET
+    assert grounded(d.evidence, render(inp)), d.evidence
+
+
+def test_rollback_advice_names_a_checkpoint_before_the_failure():
+    d = RuleDiagnoser().diagnose(make_input("lr_spike"))
+    assert "step 50" in d.recommended_action
+
+
+def test_grounding_catches_made_up_numbers():
+    rendered = render(make_input("nan"))
+    assert grounded(["loss became nan at step 60"], rendered)
+    assert not grounded(["loss reached 123.456 at step 9999"], rendered)
+
+
+# -- Ollama ---------------------------------------------------------------------------
+
+
+def _ollama(handler) -> OllamaDiagnoser:
+    return OllamaDiagnoser("m", "http://ollama", transport=httpx.MockTransport(handler))
+
+
+def test_ollama_answer_is_validated():
+    answer = template(make_input("oom"), "oom", ONSET).model_dump_json()
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": answer}})
+
+    d = _ollama(handler).diagnose(make_input("oom"))
+    assert d.failure_class == "oom"
+    assert seen["format"] == diagnosis_json_schema()
+    assert seen["options"]["temperature"] == 0
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(500, text="boom"),
+        httpx.Response(200, json={"message": {"content": "not json"}}),
+        httpx.Response(200, json={"message": {"content": '{"failure_class": "gremlins"}'}}),
+        httpx.Response(200, json={}),
+    ],
+)
+def test_ollama_failures_raise_diagnoser_error(response):
+    with pytest.raises(DiagnoserError):
+        _ollama(lambda request: response).diagnose(make_input(None))
+
+
+# -- the spend cap -------------------------------------------------------------------------
+
+
+class FakeBatches:
+    def __init__(self, output_tokens: int = 100) -> None:
+        self.created: list[list[dict]] = []
+        self.output_tokens = output_tokens
+
+    def create(self, requests):
+        self.created.append(requests)
+        return SimpleNamespace(id=f"b{len(self.created)}")
+
+    def retrieve(self, batch_id):
+        return SimpleNamespace(processing_status="ended")
+
+    def results(self, batch_id):
+        reqs = self.created[int(batch_id[1:]) - 1]
+        for r in reqs:
+            msg = SimpleNamespace(
+                usage={"input_tokens": 1000, "output_tokens": self.output_tokens},
+                stop_reason="end_turn",
+                content=[SimpleNamespace(type="text", text='{"ok": true}')],
+            )
+            yield SimpleNamespace(custom_id=r["custom_id"], result=SimpleNamespace(type="succeeded", message=msg))
+
+
+def _items(n: int, model: str = "claude-opus-5-5") -> list[batch.Item]:
+    params = {"model": model, "max_tokens": 1500, "system": "s", "messages": [{"role": "user", "content": "x" * 3000}]}
+    return [batch.Item(f"w{i}", params) for i in range(n)]
+
+
+def test_cap_is_never_passed_and_a_rerun_resumes(tmp_path: Path):
+    items = _items(40)
+    worst = batch.worst_case_usd(items[0])
+    cap = worst * 8.5
+    client = SimpleNamespace(messages=SimpleNamespace(batches=FakeBatches(output_tokens=1000)))
+    runner = batch.CappedBatchRunner(
+        client, tmp_path / "state.json", tmp_path / "raw.jsonl", max_usd=cap, chunk_size=10, log=lambda m: None
+    )
+    with pytest.raises(batch.CapReached):
+        runner.run(items)
+    assert runner.spent <= cap
+    sent = runner.sent_ids()
+    # Real answers cost less than the worst case, so later chunks still fit.
+    assert 8 <= len(sent) < 40
+    first_batches = len(client.messages.batches.created)
+
+    again = batch.CappedBatchRunner(
+        client, tmp_path / "state.json", tmp_path / "raw.jsonl", max_usd=cap * 10, chunk_size=10, log=lambda m: None
+    )
+    again.run(items)
+    resent = [r["custom_id"] for b in client.messages.batches.created[first_batches:] for r in b]
+    assert not set(resent) & sent
+    assert again.sent_ids() == {i.custom_id for i in items}
+    lines = (tmp_path / "raw.jsonl").read_text().splitlines()
+    assert len(lines) == 40
+
+
+def test_cost_maths():
+    pin, pout = batch.price("claude-opus-5-5")
+    assert math.isclose(pin * 1e6, 2.0) and math.isclose(pout * 1e6, 10.0)  # half of $4 / $20
+    assert math.isclose(batch.usage_usd("claude-opus-5-5", {"input_tokens": 1_000_000, "output_tokens": 0}), 2.0)
+    with pytest.raises(ValueError, match="no price"):
+        batch.price("claude-unknown")
+
+
+# -- teacher ------------------------------------------------------------------------------
+
+
+def _window_row(kind: str | None, wid: str = "run-1:final", split: str = "train") -> dict:
+    inp = make_input(kind)
+    cls = EXPECTED[kind]
+    return {
+        "id": wid,
+        "run_id": wid.split(":")[0],
+        "split": split,
+        "label": {"failure_class": cls, "onset_step": None if cls == "healthy" else ONSET},
+        "input": inp.model_dump(mode="json"),
+    }
+
+
+def test_teacher_request_shape():
+    item = teacher.request_for(_window_row("nan"))
+    assert item.custom_id == "run-1__final"
+    params = item.params
+    assert params["model"] == "claude-opus-5-5"
+    assert params["output_config"]["format"]["type"] == "json_schema"
+    assert "thinking" not in params and "temperature" not in params
+    assert "nan_loss" in params["messages"][0]["content"]
+
+
+def test_teacher_answers_are_checked(tmp_path: Path):
+    rows = [_window_row("nan", "a:final"), _window_row("nan", "b:final"), _window_row("nan", "c:final")]
+    dataset.write_jsonl(tmp_path / "windows.jsonl.gz", rows)
+    good = {
+        "evidence": ["loss became nan at step 60"],
+        "root_cause": "The loss overflowed.",
+        "recommended_action": "Roll back to step 50 and add gradient clipping.",
+        "confidence": 0.9,
+    }
+    made_up = {**good, "evidence": ["loss hit 99999 at step 7"]}
+    raw = tmp_path / "raw.jsonl"
+    raw.write_text(
+        "\n".join(
+            json.dumps(a)
+            for a in [
+                {"custom_id": "a__final", "type": "succeeded", "stop_reason": "end_turn", "text": json.dumps(good)},
+                {"custom_id": "b__final", "type": "succeeded", "stop_reason": "end_turn", "text": json.dumps(made_up)},
+                {"custom_id": "c__final", "type": "succeeded", "stop_reason": "refusal", "text": ""},
+            ]
+        )
+    )
+    counts = teacher.collect(tmp_path, raw, tmp_path / "rationales.jsonl")
+    assert counts == {"ok": 1, "rejected": 2, "missing": 0}
+    out = {r["id"]: r for r in dataset.read_jsonl(tmp_path / "rationales.jsonl")}
+    assert out["a:final"]["ok"] and not out["b:final"]["ok"] and out["c:final"]["reason"] == "refused"
+
+    # The SFT target keeps the label's class and action; only the wording comes from the teacher.
+    target, source = dataset.target_for(rows[0], out["a:final"]["rationale"])
+    assert source == "teacher" and target.failure_class == "nan_loss" and target.action == ACTION_FOR["nan_loss"]
+
+
+# -- evals -------------------------------------------------------------------------------
+
+
+def test_scoring():
+    rows = [_window_row(k, f"r{i}:final", "test") for i, k in enumerate([None, "nan", "oom", "lr_spike"])]
+    preds = evals.predict_local("rules", rows, "http://unused")
+    s = evals.score(rows, preds)
+    assert s["accuracy"] == 1.0 and s["macro_f1"] == 1.0 and s["onset"] == 1.0 and s["grounded"] == 1.0
+
+    wrong = [dict(p) for p in preds]
+    wrong[1] = {"id": wrong[1]["id"], "ok": False, "error": "x"}
+    s = evals.score(rows, wrong)
+    assert s["valid"] == 0.75 and s["accuracy"] == 0.75
+    assert s["per_class"]["nan_loss"]["recall"] == 0.0
+
+
+def test_anthropic_answers_are_parsed():
+    d = template(make_input(None), "healthy", None)
+    ok, err = evals.parse_answer({"type": "succeeded", "stop_reason": "end_turn", "text": d.model_dump_json()})
+    assert ok == d and err is None
+    assert evals.parse_answer({"type": "succeeded", "stop_reason": "refusal", "text": ""}) == (None, "refusal")
+    assert evals.parse_answer(None) == (None, "no answer")
+
+
+# -- the live tool --------------------------------------------------------------------
+
+
+def _seed_run(app, fake_backend, kind: str | None) -> str:
+    run = app.service.launch("diag")
+    h = history(kind)
+    rows = [(s, key, v) for key, series in h["metrics"].items() for s, v in series]
+    app.service.store.add_metrics(run.id, rows)
+    fake_backend.log_lines[f"fake-{run.id}"] = h["logs"]
+    fake_backend.finish(run.id, h["exit_code"])
+    return run.id
+
+
+def test_service_diagnoses_with_rules_by_default(app, fake_backend):
+    run_id = _seed_run(app, fake_backend, "stall")
+    result = app.service.diagnose(run_id)
+    assert result.diagnosed_by == "rules" and result.fallback_reason is None
+    assert result.diagnosis.failure_class == "data_stall"
+    assert result.diagnosis.onset_step == ONSET
+
+
+class StubDiagnoser:
+    name = "ollama:stub"
+
+    def __init__(self, answer=None, error: str | None = None) -> None:
+        self.answer, self.error = answer, error
+
+    def diagnose(self, inp):
+        if self.error:
+            raise DiagnoserError(self.error)
+        return self.answer
+
+
+def test_model_answer_is_used_when_it_holds_up(app, fake_backend):
+    run_id = _seed_run(app, fake_backend, "oom")
+    answer = RuleDiagnoser().diagnose(app.service.diagnosis_input(run_id))
+    app.service.diagnoser = StubDiagnoser(answer)
+    result = app.service.diagnose(run_id)
+    assert result.diagnosed_by == "ollama:stub" and result.fallback_reason is None
+
+
+@pytest.mark.parametrize(
+    ("stub", "reason"),
+    [
+        (StubDiagnoser(error="could not reach Ollama"), "could not reach Ollama"),
+        ("made_up", "not in the run's history"),
+        ("wrong_action", "wrong action"),
+    ],
+)
+def test_rules_take_over_when_the_model_fails(app, fake_backend, stub, reason):
+    run_id = _seed_run(app, fake_backend, "oom")
+    good = RuleDiagnoser().diagnose(app.service.diagnosis_input(run_id))
+    if stub == "made_up":
+        stub = StubDiagnoser(good.model_copy(update={"evidence": ["memory hit 12345 GiB at step 777"]}))
+    elif stub == "wrong_action":
+        stub = StubDiagnoser(good.model_copy(update={"action": "continue"}))
+    app.service.diagnoser = stub
+    result = app.service.diagnose(run_id)
+    assert result.diagnosed_by == "rules"
+    assert reason in result.fallback_reason
+    assert result.diagnosis.failure_class == "oom"
+
+
+@pytest.mark.anyio
+async def test_diagnose_run_tool(app, fake_backend):
+    from mcp import Client
+
+    run_id = _seed_run(app, fake_backend, "preemption")
+    async with Client(app.mcp) as client:
+        got = await client.call_tool("diagnose_run", {"run_id": run_id})
+        assert not got.is_error, got.content
+        out = got.structured_content
+        assert out["diagnosis"]["failure_class"] == "preemption"
+        assert out["diagnosis"]["action"] == "resume_from_checkpoint"
+        missing = await client.call_tool("diagnose_run", {"run_id": "nope"})
+        assert missing.is_error
+
+
+def test_unknown_diagnoser_setting_is_refused():
+    from gpuops.config import Settings
+    from gpuops.service import RunService
+
+    with pytest.raises(ValueError, match="unknown diagnoser"):
+        RunService(Settings(diagnoser="magic"), store=SimpleNamespace(db=None), backend=None)  # type: ignore[arg-type]
+
+
+def test_training_examples_put_the_answer_in_the_completion(tmp_path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sft", Path(__file__).parents[1] / "training" / "sft.py")
+    sft = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sft)
+    row = _window_row("oom")
+    target, _ = dataset.target_for(row)
+    path = tmp_path / "train.jsonl"
+    path.write_text(json.dumps(dataset.chat_example(row, target)) + "\n")
+    [ex] = sft.load_split(path)
+    assert [m["role"] for m in ex["prompt"]] == ["system", "user"]
+    assert Diagnosis.model_validate_json(ex["completion"][0]["content"]) == target
