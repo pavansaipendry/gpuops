@@ -150,24 +150,36 @@ def fetch_base(model: str = DEFAULT_MODEL) -> str:
     from fnmatch import fnmatch
 
     from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
 
     dest = _base_path(model)
     marker = dest / ".download-complete"  # written last, so a cut-off download is never taken as done
     if marker.exists():
         print(f"base model already in the volume at {dest}", flush=True)
         return str(dest)
-    token = os.environ["HF_TOKEN"]
-    info = HfApi().model_info(model, token=token, files_metadata=True)
-    files = [f for f in info.siblings if any(fnmatch(f.rfilename, pat) for pat in BASE_PATTERNS)]
-    total = sum(f.size or 0 for f in files)
-    print(f"downloading {model}: {len(files)} files, {total / 1e9:.1f} GB", flush=True)
-    t0, done = time.time(), 0
-    for i, f in enumerate(files, 1):
-        hf_hub_download(model, f.rfilename, local_dir=dest, token=token)
-        done += f.size or 0
-        mins = (time.time() - t0) / 60
-        gb = f"{done / 1e9:.1f} of {total / 1e9:.1f} GB"
-        print(f"  [{i}/{len(files)}] {f.rfilename}: {gb}, {mins:.1f} min", flush=True)
+    try:
+        token = os.environ["HF_TOKEN"]
+        info = HfApi().model_info(model, token=token, files_metadata=True)
+        files = [f for f in info.siblings if any(fnmatch(f.rfilename, pat) for pat in BASE_PATTERNS)]
+        total = sum(f.size or 0 for f in files)
+        print(f"downloading {model}: {len(files)} files, {total / 1e9:.1f} GB", flush=True)
+        t0, done = time.time(), 0
+        for i, f in enumerate(files, 1):
+            hf_hub_download(model, f.rfilename, local_dir=dest, token=token)
+            done += f.size or 0
+            mins = (time.time() - t0) / 60
+            gb = f"{done / 1e9:.1f} of {total / 1e9:.1f} GB"
+            print(f"  [{i}/{len(files)}] {f.rfilename}: {gb}, {mins:.1f} min", flush=True)
+    except GatedRepoError:
+        # A plain RuntimeError, because the local side may not have huggingface_hub to unpickle
+        # the original, and then all you'd see is "could not deserialize remote exception".
+        raise RuntimeError(
+            f"Hugging Face says your token can't download {model} yet. It is a gated model: open "
+            f"its page on huggingface.co, accept the license and wait for the approval email, or "
+            f"pass --model with an ungated copy of the same weights."
+        ) from None
+    except HfHubHTTPError as exc:
+        raise RuntimeError(f"Hugging Face refused the download of {model}: {exc}") from None
     marker.write_text(model + "\n")
     volume.commit()
     print(f"base model saved to the volume in {(time.time() - t0) / 60:.1f} min", flush=True)
