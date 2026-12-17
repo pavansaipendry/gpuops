@@ -12,7 +12,7 @@ About 8 weeks at around 15 hours a week, or about 4 weeks full time. Every phase
 6. **Auth.** gpuops is an OAuth 2.1 resource server; Keycloak is the authorization server. Scopes `runs:read`, `runs:write`, `gpu:spend`, `admin`. Tools a token cannot use are hidden and refused. Protected Resource Metadata, audience-bound tokens, no token passthrough.
 7. **Compute backend.** One `Backend` interface (`submit`, `status`, `logs`, `cancel`) with local, Kubernetes (k3d plus Kueue) and cloud GPU implementations. Multi-worker CPU runs use `torch.distributed` with `gloo` to simulate hung ranks and stragglers for free.
 8. **Data path.** Metrics into Postgres through the ingest API, logs from the backend and archived to object storage, checkpoints in object storage with a manifest in Postgres. Detection is deterministic; the model only explains.
-9. **The diagnostician.** QLoRA on an open ~3B instruct model on a free Kaggle T4, exported to GGUF and served by Ollama on a laptop CPU. Input: config, windowed metric summary, last log lines, detector flags. Output: strict JSON with failure class, evidence, root cause, recommended action and confidence. Labels come from the fault injector, not from a teacher model.
+9. **The diagnostician.** QLoRA on an open ~3B instruct model, data-parallel across several GPUs on Modal (torchrun DDP), exported to GGUF and served by Ollama, on a laptop CPU or scaled to zero on Modal. Input: config, windowed metric summary, last log lines, detector flags. Output: strict JSON with failure class, evidence, root cause, recommended action and confidence. Labels come from the fault injector, not from a teacher model.
 10. **Evals.** Protocol conformance in pytest plus MCP Inspector in CI; diagnosis accuracy on a held-out set against base 3B, Haiku and Sonnet; about 40 scripted agent scenarios scored on root cause, recovery, unapproved spend and time to recovery.
 11. **Observability.** OpenTelemetry spans from the SDK, trace context carried in `_meta`, Jaeger, Prometheus and Grafana.
 12. **Clients.** MCP Inspector, Claude Code and Claude Desktop as real hosts, plus a small custom agent that speaks the full 2026 client side, which doubles as the eval harness.
@@ -60,18 +60,19 @@ What changed from the plan while building it:
 - The time cap is enforced twice: by a sweeper on every replica, and by `activeDeadlineSeconds` on the Kubernetes Job.
 - Over HTTP without sign-in, gpuops refuses to listen beyond localhost unless told to, because every caller would hold every scope.
 
-### Phase 3: Train the diagnostician (weeks 5 to 6, about $9.50 of API credit)
+### Phase 3: Train the diagnostician (weeks 5 to 6, about $5 of API credit and $4 of Modal credit)
 
 - [x] About 300 fault-injected runs, about 2,000 labelled windows (300 runs, 1,983 windows)
 - [x] Teacher rationales through the Claude batch API or DeepSeek: the script, with a hard spend cap and resume
 - [ ] Teacher run itself (paid, with your own DeepSeek or Anthropic key)
-- [x] QLoRA training script and Kaggle notebook, GGUF export, Ollama Modelfile
-- [ ] Fine-tune run on Kaggle and `ollama create`
+- [x] QLoRA training script, data-parallel with torchrun DDP; Modal app with hard timeouts and cost estimates; sharded eval; GGUF export; Ollama Modelfile; scale-to-zero Modal endpoint
+- [ ] Scaling bench on 1, 2 and 4 GPUs, and the fine-tune run on Modal
+- [ ] `ollama create`, locally or on Modal
 - [x] `diagnose_run`, with the rules as fallback
 - [x] Eval harness; rules baseline scored (100% class accuracy, 93.6% onset)
 - [ ] Diagnosis evals against base 3B, the fine-tuned 3B, Haiku and Sonnet
 
-What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. The rules diagnoser turned out to be perfect on this test set, which says more about how clean synthetic faults are than about the rules. Phase 5's scenarios should include messier failures, where a model has room to beat them.
+What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. The rules diagnoser turned out to be perfect on this test set, which says more about how clean synthetic faults are than about the rules. Phase 5's scenarios should include messier failures, where a model has room to beat them. The fine-tune moved from a free Kaggle T4 to Modal so it can run data-parallel across several GPUs, which is closer to how real training is run and gives a scaling measurement to report.
 
 ### Phase 4: Real GPU (week 7, about $2.40 of a $5 deposit)
 

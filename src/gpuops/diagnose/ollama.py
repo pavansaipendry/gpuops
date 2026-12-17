@@ -7,6 +7,7 @@ Anything that goes wrong raises DiagnoserError so the caller can fall back.
 
 from __future__ import annotations
 
+import os
 from typing import Protocol
 
 import httpx
@@ -18,6 +19,16 @@ from .window import SYSTEM_PROMPT, render
 
 class DiagnoserError(RuntimeError):
     pass
+
+
+def modal_proxy_headers() -> dict[str, str]:
+    """Proxy-auth headers for an Ollama served on Modal with requires_proxy_auth.
+
+    Read from GPUOPS_OLLAMA_MODAL_KEY and GPUOPS_OLLAMA_MODAL_SECRET in your shell,
+    so the token never sits in a config file. Empty when they are not set.
+    """
+    key, secret = os.environ.get("GPUOPS_OLLAMA_MODAL_KEY"), os.environ.get("GPUOPS_OLLAMA_MODAL_SECRET")
+    return {"Modal-Key": key, "Modal-Secret": secret} if key and secret else {}
 
 
 class Diagnoser(Protocol):
@@ -35,12 +46,13 @@ class OllamaDiagnoser:
         timeout: float = 120.0,
         num_ctx: int = 4096,
         transport: httpx.BaseTransport | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.model = model
         self.name = f"ollama:{model}"
         self.base_url = base_url.rstrip("/")
         self.num_ctx = num_ctx
-        self._http = httpx.Client(timeout=timeout, transport=transport)
+        self._http = httpx.Client(timeout=timeout, transport=transport, headers=headers or {})
 
     def diagnose(self, inp: DiagnosisInput) -> Diagnosis:
         body = {

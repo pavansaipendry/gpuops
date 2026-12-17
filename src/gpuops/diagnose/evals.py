@@ -36,7 +36,7 @@ from pydantic import ValidationError
 
 from .batch import CappedBatchRunner, CapReached, Item, plan, usage_usd
 from .dataset import read_jsonl
-from .ollama import DiagnoserError, OllamaDiagnoser
+from .ollama import DiagnoserError, OllamaDiagnoser, modal_proxy_headers
 from .rules import RuleDiagnoser
 from .schema import ACTION_FOR, FAILURE_CLASSES, Diagnosis, DiagnosisInput, diagnosis_json_schema
 from .targets import grounded
@@ -60,7 +60,7 @@ def predict_local(backend: str, rows: list[dict[str, Any]], ollama_url: str) -> 
     if backend == "rules":
         diagnoser: Any = RuleDiagnoser()
     elif backend.startswith("ollama:"):
-        diagnoser = OllamaDiagnoser(backend.removeprefix("ollama:"), ollama_url)
+        diagnoser = OllamaDiagnoser(backend.removeprefix("ollama:"), ollama_url, headers=modal_proxy_headers())
     else:
         raise ValueError(f"unknown backend {backend}")
     preds = []

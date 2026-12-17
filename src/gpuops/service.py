@@ -17,7 +17,7 @@ from .backends import Backend, BackendError, JobSpec, JobState
 from .budget import BudgetError, Ledger, estimate, load_price_book
 from .config import Settings
 from .detect import DetectorConfig, detect, first_bad_step
-from .diagnose.ollama import Diagnoser, DiagnoserError, OllamaDiagnoser
+from .diagnose.ollama import Diagnoser, DiagnoserError, OllamaDiagnoser, modal_proxy_headers
 from .diagnose.rules import RuleDiagnoser
 from .diagnose.schema import ACTION_FOR, DiagnosisInput, DiagnosisResult
 from .diagnose.targets import grounded
@@ -75,7 +75,10 @@ class RunService:
         self.diagnoser: Diagnoser | None = None
         if settings.diagnoser == "ollama":
             self.diagnoser = OllamaDiagnoser(
-                settings.ollama_model, settings.ollama_url, timeout=settings.ollama_timeout
+                settings.ollama_model,
+                settings.ollama_url,
+                timeout=settings.ollama_timeout,
+                headers=modal_proxy_headers(),
             )
         elif settings.diagnoser != "rules":
             raise ValueError(f"unknown diagnoser {settings.diagnoser!r}; use 'rules' or 'ollama'")

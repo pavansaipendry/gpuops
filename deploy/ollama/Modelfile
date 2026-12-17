@@ -2,7 +2,7 @@
 #
 #   ollama create gpuops-diagnose -f deploy/ollama/Modelfile
 #
-# Put the GGUF from the Kaggle notebook next to this file first (or change FROM).
+# Put the GGUF from `modal run training/modal_app.py::main` next to this file first (or change FROM).
 # The template follows Llama 3.2's own chat template, including the
 # date header it adds to the system turn, so the model sees exactly the prompt
 # layout it was trained on. If you trained a different base model, use its template.

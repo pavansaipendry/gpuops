@@ -21,7 +21,7 @@ The end goal: the diagnosis model in step 4 is trained by gpuops itself, through
 | 0. Skeleton | MCP server on stdio, Postgres, checkpoint store, tiny GPT job, launch / get / list / cancel | Done |
 | 1. See and recover | Metric ingest, log and metric resources with cursors, `subscriptions/listen`, checkpoints with lineage, fault injector, deterministic detector, `rollback_run` | Done, except multi-pod `gloo` runs and the hung-rank fault |
 | 2. Real infra | Sign-in with OAuth scopes, budget ledger, `estimate_cost`, single-use spend approval via MRTR, time caps, tasks extension, per-team Kueue queues | Done, except a live Kueue check and a load-balanced 2-replica deploy |
-| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, QLoRA notebook, Ollama serving, `diagnose_run`, evals | Built and baseline scored. The paid teacher run and the GPU fine-tune are yours to start (see below) |
+| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Built and baseline scored. The paid teacher run and the GPU fine-tune are yours to start (see below) |
 | 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel | Planned |
 | 5. Prove it | Agent scenarios, traces and dashboards, numbers in this README | Planned |
 
@@ -232,6 +232,7 @@ Design choices worth calling out:
 | `GPUOPS_OLLAMA_URL` | `http://127.0.0.1:11434` | |
 | `GPUOPS_OLLAMA_MODEL` | `gpuops-diagnose` | the name you gave `ollama create` |
 | `GPUOPS_OLLAMA_TIMEOUT` | `60` | seconds before the rules answer instead |
+| `GPUOPS_OLLAMA_MODAL_KEY` / `GPUOPS_OLLAMA_MODAL_SECRET` | unset | Modal proxy token, for the Ollama endpoint on Modal |
 
 In HTTP mode (`gpuops serve --transport http`) the ingest API is served on the same port as `/mcp`.
 
@@ -268,15 +269,58 @@ ant auth login                       # or set ANTHROPIC_API_KEY in your own shel
 python -m gpuops.diagnose.teacher run --max-usd 8.00
 ```
 
-The cap is hard for both. For DeepSeek, each request is only sent if its worst case (all 1,500 output tokens at the peak price) fits in what is left of the cap, and the recorded spend uses peak prices too, so as long as the prices in `deepseek.py` match DeepSeek's page, your bill should not be higher than what the script reports. A timeout or server error is counted at its full worst case, since it may have been billed. For Claude, a batch is only sent if its worst case fits after the real cost of earlier batches. Both resume without paying twice. Failure windows go first, so if the cap is reached the windows left on template text are healthy ones. Commit `data/diagnosis/teacher/rationales.jsonl` afterwards so the notebook can use it.
+The cap is hard for both. For DeepSeek, each request is only sent if its worst case (all 1,500 output tokens at the peak price) fits in what is left of the cap, and the recorded spend uses peak prices too, so as long as the prices in `deepseek.py` match DeepSeek's page, your bill should not be higher than what the script reports. A timeout or server error is counted at its full worst case, since it may have been billed. For Claude, a batch is only sent if its worst case fits after the real cost of earlier batches. Both resume without paying twice. Failure windows go first, so if the cap is reached the windows left on template text are healthy ones. Commit `data/diagnosis/teacher/rationales.jsonl` afterwards; the fine-tune picks it up from the repo.
 
-**2. Fine-tune (free, Kaggle).** Open `training/qlora_kaggle.ipynb` on Kaggle with a T4, add your Hugging Face token as the `HF_TOKEN` secret after accepting the Llama 3.2 license, and run it. It builds the SFT files, trains a rank-16 QLoRA adapter for 2 epochs with the loss on the answer only, scores the merged model on test windows, and writes a q8_0 GGUF. `training/sft.py` is the same training code for any CUDA machine.
+**2. Fine-tune on Modal, data-parallel across GPUs (about $2 of Modal credit).** `training/modal_app.py` trains a rank-16 QLoRA adapter on Llama 3.2 3B Instruct with the loss on the answer only, on N GPUs in one container:
 
-**3. Serve.** Put the GGUF next to `deploy/ollama/Modelfile`, then:
+- `torchrun --standalone` starts one process per GPU. Each holds its own 4-bit copy of the base model and the LoRA weights, trains on its slice of every batch, and DDP averages the LoRA gradients with NCCL all-reduce.
+- The global batch is held at 16 (per-GPU batch x GPUs x accumulation steps), so 1, 2 or 4 GPUs train the same model with the same hyperparameters. Only the wall-clock time and the cost change.
+- bf16 on GPUs that have it (L4, A10, A100), fp16 on T4s. Non-reentrant gradient checkpointing, since reentrant checkpointing breaks DDP over a frozen base.
+- The held-out test windows are then scored on all GPUs at once, each taking every Nth window, with the same scorer as every other row of the results table.
+- The base model is downloaded once into a Modal volume by a CPU container, and the GGUF export runs on a CPU container afterwards, so no GPU is billed while it waits.
+
+One-time setup, in your own terminal. Tokens go into Modal's own secret store or your shell, never into a file in the repo or a chat:
+
+```bash
+pip install -e ".[modal]"
+modal setup                                              # signs in to your Modal account in the browser
+modal secret create huggingface HF_TOKEN=<your token>    # after accepting the Llama 3.2 license on Hugging Face
+```
+
+Then:
+
+```bash
+modal run training/modal_app.py::bench                   # optional: the scaling table below, about $1.40
+modal run training/modal_app.py::main                    # train on 4 x L4, score, export GGUF, about $2.20
+modal volume get gpuops-train runs/<run>/gpuops-diagnose-q8_0.gguf deploy/ollama/gpuops-diagnose-q8_0.gguf
+```
+
+`--gpus 2 --gpu A10` picks another shape; `--timeout-min` overrides the hard timeout. Before anything starts, each command prints the hourly rate, a rough estimate and the most it can cost, then asks. The training container has a hard timeout of twice the rough estimate (at least 45 minutes), and Modal stops it there, so the default 4 x L4 run cannot cost more than about $4.60. The estimates use Modal's December 2026 prices and a guessed throughput; `bench` replaces the guess with a measured one. Results land in `training/results/`; commit them.
+
+Scaling, measured by `bench` (40 optimizer steps at a fixed global batch of 16, the first 5 left out as warmup):
+
+| GPUs | Samples/s | Tokens/s | Speedup | Scaling efficiency |
+|---|---|---|---|---|
+| 1 x L4 | | | 1.00x | 100% |
+| 2 x L4 | | | | |
+| 4 x L4 | | | | |
+
+Not run yet. Expect less than linear: each step ends with an all-reduce of the LoRA gradients over PCIe, and with only 16 examples per step, 4 GPUs get 4 each.
+
+**3. Serve.** Locally with Ollama: put the GGUF next to `deploy/ollama/Modelfile`, then:
 
 ```bash
 ollama create gpuops-diagnose -f deploy/ollama/Modelfile
 GPUOPS_DIAGNOSER=ollama gpuops serve
+```
+
+Or on Modal, scaled to zero when idle: `modal deploy training/modal_app.py` serves the latest exported model with Ollama on a T4 ($0.54 an hour while it runs). It stops 5 minutes after the last request and costs nothing while stopped; the first request after that waits a minute or two while it starts. The endpoint requires a Modal proxy token, so a stranger who finds the URL cannot spend your credit. Create one under Settings > Proxy Auth Tokens in Modal, then in your own shell:
+
+```bash
+export GPUOPS_DIAGNOSER=ollama
+export GPUOPS_OLLAMA_URL=https://<your-workspace>--gpuops-train-serve.modal.run    # printed by modal deploy
+export GPUOPS_OLLAMA_MODAL_KEY=<token id> GPUOPS_OLLAMA_MODAL_SECRET=<token secret>
+gpuops serve
 ```
 
 **4. Score.** Every backend gets the same prompt and the same windows:
@@ -284,13 +328,13 @@ GPUOPS_DIAGNOSER=ollama gpuops serve
 ```bash
 ollama pull llama3.2:3b
 python -m gpuops.diagnose.evals run --backend ollama:llama3.2:3b          # base model, free
-python -m gpuops.diagnose.evals run --backend ollama:gpuops-diagnose      # fine-tuned, free
+python -m gpuops.diagnose.evals run --backend ollama:gpuops-diagnose      # fine-tuned, free locally
 python -m gpuops.diagnose.evals run --backend anthropic:claude-haiku-5-5 --max-usd 0.25
 python -m gpuops.diagnose.evals run --backend anthropic:claude-sonnet-5-5 --max-usd 1.25
 python -m gpuops.diagnose.evals report
 ```
 
-The two hosted evals add at most $1.50, keeping all of Phase 3 inside $9.50. They run at low effort with structured outputs and no fallback model, so a refusal counts as a miss rather than being answered by another model.
+The two hosted evals add at most $1.50. With the DeepSeek teacher, all of Phase 3 comes to about $5 of API credit plus about $4 of Modal credit. They run at low effort with structured outputs and no fallback model, so a refusal counts as a miss rather than being answered by another model.
 
 ## Running on Kubernetes (k3d)
 
@@ -314,11 +358,11 @@ Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifac
 - `tasks/update` accepts and ignores input, because a run never waits for input once it has started.
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
 - Kubernetes logs are read whole and then paged; fine for small jobs, to be replaced by archived logs in object storage.
-- The diagnosis data is synthetic: six injected faults on one tiny model. The training notebook has been run end to end on the CPU with a tiny stand-in model to check the code path, but not yet on Kaggle with Llama 3.2.
+- The diagnosis data is synthetic: six injected faults on one tiny model. The DDP training and sharded eval have been run end to end with 2 processes on the CPU (gloo) with a tiny stand-in model to check the code path, but not yet on Modal GPUs with Llama 3.2.
 
 ## Cost
 
-The whole plan is designed to run on about $2.40 of rented GPU time (a $5 minimum deposit) plus about $26 of API credit. Phases 0 to 2 cost nothing: everything runs on a laptop. No GPU gets rented before Phase 4, and only now that the budget ledger exists.
+Phases 0 to 2 cost nothing: everything runs on a laptop. Phase 3 is the first that spends: about $3 for the DeepSeek teacher (or up to $8 with Claude), up to $1.50 of hosted evals, and about $4 of Modal credit for the scaling bench and the 4-GPU fine-tune, out of Modal's $30 a month. Every paid step prints its worst case first and is capped: the API steps by a dollar cap, the GPU steps by a hard timeout.
 
 ## License
 

@@ -578,3 +578,67 @@ def test_training_examples_put_the_answer_in_the_completion(tmp_path: Path):
     [ex] = sft.load_split(path)
     assert [m["role"] for m in ex["prompt"]] == ["system", "user"]
     assert Diagnosis.model_validate_json(ex["completion"][0]["content"]) == target
+
+
+# -- distributed training and Modal ---------------------------------------------------------
+
+
+def _load_training(name: str):
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "training" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"gpuops_training_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_global_batch_is_the_same_at_any_gpu_count():
+    sft = _load_training("sft")
+    for world, accum in [(1, 4), (2, 2), (4, 1)]:
+        assert sft.grad_accum_for(16, 4, world) == accum
+        assert 4 * world * sft.grad_accum_for(16, 4, world) == 16
+    with pytest.raises(SystemExit, match="not a multiple"):
+        sft.grad_accum_for(16, 4, 8)
+
+
+def test_dist_env_defaults_to_one_process(monkeypatch):
+    sft = _load_training("sft")
+    for var in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
+        monkeypatch.delenv(var, raising=False)
+    assert sft.dist_env() == (1, 0, 0)
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    assert sft.dist_env() == (4, 3, 3)
+
+
+def test_ollama_on_modal_gets_proxy_headers(monkeypatch):
+    from gpuops.diagnose.ollama import modal_proxy_headers
+
+    monkeypatch.delenv("GPUOPS_OLLAMA_MODAL_KEY", raising=False)
+    monkeypatch.delenv("GPUOPS_OLLAMA_MODAL_SECRET", raising=False)
+    assert modal_proxy_headers() == {}
+    monkeypatch.setenv("GPUOPS_OLLAMA_MODAL_KEY", "wk-1")
+    monkeypatch.setenv("GPUOPS_OLLAMA_MODAL_SECRET", "ws-2")
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.update(req.headers)
+        answer = template(make_input("nan"), "nan_loss", ONSET).model_dump_json()
+        return httpx.Response(200, json={"message": {"content": answer}})
+
+    transport = httpx.MockTransport(handler)
+    d = OllamaDiagnoser("m", "https://x.modal.run", transport=transport, headers=modal_proxy_headers())
+    d.diagnose(make_input("nan"))
+    assert seen["modal-key"] == "wk-1" and seen["modal-secret"] == "ws-2"
+
+
+def test_modal_cost_estimate_bounds():
+    pytest.importorskip("modal")
+    app = _load_training("modal_app")
+    cpu, mem = app._resources(4)
+    rate = app._rate_per_s("L4", 4, cpu, mem / 1024)
+    assert math.isclose(rate, 4 * 0.000206 + cpu * 0.0000131 + 64 * 0.00000222)
+    with pytest.raises(SystemExit, match="unknown GPU"):
+        app._rate_per_s("H900", 1, 2, 16)
