@@ -54,6 +54,13 @@ class TrainConfig(BaseModel):
     log_every: int = Field(default=1, ge=1)
     flush_every: int = Field(default=10, ge=1, description="Send metrics to the ingest API every N steps.")
     corpus_chars: int = Field(default=200_000, ge=1000)
+    # Harmless noise a real cluster adds, all off by default. The diagnosis dataset turns it
+    # on so healthy runs carry the same kind of blips that faults do.
+    ckpt_pause_s: float = Field(default=0.0, ge=0, le=60, description="Extra wait on checkpoint steps.")
+    hiccup_prob: float = Field(default=0.0, ge=0, le=1, description="Chance per step of a short random wait.")
+    hiccup_max_s: float = Field(default=0.0, ge=0, le=60)
+    hard_batch_prob: float = Field(default=0.0, ge=0, le=1, description="Chance per step of a partly messy batch.")
+    hard_batch_frac: float = Field(default=0.2, gt=0, le=1)
 
 
 class Run(BaseModel):

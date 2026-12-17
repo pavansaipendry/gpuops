@@ -241,13 +241,13 @@ In HTTP mode (`gpuops serve --transport http`) the ingest API is served on the s
 Everything up to the paid and GPU steps is in the repo and reproducible for free:
 
 ```bash
-python -m gpuops.diagnose.dataset generate --out data/diagnosis   # 300 runs, about 30 minutes on 4 CPU cores
+python -m gpuops.diagnose.dataset generate --out data/diagnosis   # 300 runs, about 35 minutes on 4 CPU cores
 python -m gpuops.diagnose.dataset windows --out data/diagnosis    # labelled windows and manifest.json
 python -m gpuops.diagnose.evals run --backend rules                # the baseline
 python -m gpuops.diagnose.teacher plan                             # free: what the teacher step would cost
 ```
 
-The committed `data/diagnosis/` already holds the runs, windows and manifest (with sha256 of each file), so you can skip straight to the next part.
+The committed `data/diagnosis/` already holds the runs, windows and manifest (with sha256 of each file), so you can skip straight to the next part. The generator is version 2; the easier round 1 data is kept in `data/diagnosis-v1/` (see the results below for why it was replaced).
 
 **1. Teacher rationales (paid, optional).** A large model rewrites the evidence and explanation for each train and val window. It is told the true class and onset and never changes them. Every answer is checked: valid JSON, 1 to 4 evidence lines, each quoting a number that is in the window. Failures keep the plain template text. Skipping this step is fine: the model then trains on the template text, and everything after works the same.
 
@@ -308,24 +308,43 @@ Scaling, measured by `bench` on Modal on December 17, 2026 (QLoRA on `unsloth/Ll
 
 Four GPUs train 3.7 times as fast as one, keeping 92% of linear scaling. The loss comes from the end of each step, where DDP all-reduces the LoRA gradients over PCIe (the L4s have no NVLink), and from the smaller per-GPU batch: a global batch of 16 leaves each of 4 GPUs only 4 examples per step. Raw numbers are in `training/results/scaling.json`.
 
-**Results, and why a perfect score needs a second look.** The 4 x L4 fine-tune on `unsloth/Llama-3.2-3B-Instruct` took 19.2 minutes (16.5 of them training) and scored the 197 test windows perfectly. So does the rules baseline, which is the real finding: on this simulator every fault leaves an explicit signal (the logged learning rate jumps, the loss goes non-finite, the loader prints that it is waiting, the process prints that it was preempted), and a few thresholds catch all of them.
+**Results, round 1: a perfect score that was too easy.** The first 4 x L4 fine-tune on `unsloth/Llama-3.2-3B-Instruct` took 19.2 minutes (16.5 of them training) and scored the 197 test windows perfectly. So did the rules baseline, which was the real finding: on the first simulator every fault left an explicit signal (the logged learning rate jumped, the loader printed that it was waiting, the process printed that it was preempted), and a few thresholds caught all of them. The splits were checked for leakage and came out clean: no run in two splits, no identical inputs across splits, no shared configs or shared starts. That data, its teacher rationales and its hard set are kept in `data/diagnosis-v1/`.
 
-| Model | Set | Accuracy | Macro-F1 | Valid JSON | Onset | Grounded |
+| Model (round 1) | Set | Accuracy | Macro-F1 | Valid JSON | Onset | Grounded |
 |---|---|---|---|---|---|---|
 | Rules | test (197) | 1.0 | 1.0 | 1.0 | 0.936 | 1.0 |
 | Rules | hard (715) | 0.99 | 0.995 | 1.0 | 0.955 | 1.0 |
-| Llama 3.2 3B, untuned | test (197) | | | | | |
-| Llama 3.2 3B, untuned | hard (715) | | | | | |
 | Fine-tuned, 4 x L4 | test (197) | 1.0 | 1.0 | 1.0 | | |
-| Fine-tuned, 4 x L4 | hard (715) | | | | | |
 
-How the score was checked:
+**Round 2: faults that only show in the numbers.** The generator (version 2, now in `data/diagnosis/`) takes the easy tells away and adds the noise a real cluster has:
 
-- **No leakage between splits.** Splits are by run, stratified by fault kind. No run appears in two splits, no two windows in different splits have the same input (with the run id taken out), no train and test runs share a config apart from the seed, and no two runs share their first 30 steps.
-- **A hard held-out set** (`data/diagnosis/hard/`, 96 runs, 715 windows, never trained on): a deeper model with a different width, context, batch and run length than any training run; faults far below the training ranges (LR spikes of 2 to 6x against 8 to 150x in training, bad shards of 2 to 4 steps against 5 to 40, stalls under 1.2 s against 1.5 to 5 s); and healthy runs at a higher learning rate with no clipping, so the detector fires on noise. Healthy runs that diverged on their own would carry a wrong label, so the generator drops them (none did this time). Rebuild it for free with `python -m gpuops.diagnose.dataset generate --hard --seed 23 --out data/diagnosis/hard` and `windows --hard`.
+- **No learning rate column.** Many training loops never log it, so an LR spike only shows through what it does: the loss climbs over several steps and stays unsettled, and the gradient norm jumps.
+- **Quiet stalls.** The loader prints nothing. A stall is either one slow step (0.8 to 5 s) or a run of 2 to 5 slow steps (0.35 to 1.5 s each), and never on a checkpoint step.
+- **Harmless slow steps in every run**, healthy ones included: a sync before each checkpoint (up to 1.5 s) and the odd random hiccup (up to 0.6 s).
+- **The odd messy batch in every run**: a single step where 10 to 35% of the batch is garbage, so a lone loss blip is normal. A bad shard is a burst of high loss over 3 to 30 steps that comes back down.
+- **OOM, preemption and NaN keep their honest signals** (an error, exit code 143, a non-finite loss), because that is what they look like in real life.
+- **Labels follow what is visible.** An LR spike's onset is the first step whose loss it moves. Runs where a spike or shard left the loss untouched, and healthy runs that diverged on their own, are dropped (2 of 300), since nothing in them could back the label.
+
+The model's input gained one section, "Outlier steps", which lists every slow step and every loss jump, grouped into runs of consecutive steps, so a reader can tell a lone blip from a burst and a checkpoint sync from a stall. The detector only reports the first event of each kind. The hand-written rules are unchanged from round 1, on purpose: they are the baseline that a fine-tuned model has to beat without anyone writing new thresholds.
+
+| Model (round 2) | Set | Accuracy | Macro-F1 | Valid JSON | Onset | Grounded |
+|---|---|---|---|---|---|---|
+| Rules | test (215) | 0.372 | 0.543 | 1.0 | 0.672 | 1.0 |
+| Rules | hard (747) | 0.216 | 0.497 | 1.0 | 0.531 | 1.0 |
+| Llama 3.2 3B, untuned | test (215) | | | | | |
+| Llama 3.2 3B, untuned | hard (747) | | | | | |
+| Fine-tuned, 4 x L4 | test (215) | | | | | |
+| Fine-tuned, 4 x L4 | hard (747) | | | | | |
+
+The rules now mistake almost every harmless slow step for a stall and every LR spike for a stall or a bad shard. The classes are still separable from the input: every labelled stall, bad shard and LR spike shows in the outlier lines at its onset step, and every template answer cites numbers that are in its input.
+
+How the round 2 score is checked:
+
+- **No leakage between splits.** Splits are by run, stratified by fault kind, as in round 1.
+- **A hard held-out set** (`data/diagnosis/hard/`, 98 runs, 747 windows, never trained on): a deeper model with a different width, context, batch and run length than any training run; more noise (checkpoint syncs of 0.4 to 2 s, more hiccups and messy batches); faults outside the training ranges (LR spikes that land either below or far above the training range, 2-step bad shards that corrupt under 60% of each batch, single stalls shorter than any in training, and runs of 6 to 8 mildly slow steps); and healthy runs at a higher learning rate with no clipping. Rebuild it for free with `python -m gpuops.diagnose.dataset generate --hard --seed 23 --out data/diagnosis/hard` and `windows --hard`.
 - **The untuned base model** on the same prompts, to show what fine-tuning bought. Every model's answer is parsed the same way, forgiving a Markdown fence around the JSON, so the base model doesn't lose on wrapping alone.
 
-`modal run training/modal_app.py::evaluate --run-name <run> --yes` scores the base model on test and hard and the fine-tune on hard, on 4 x L4 (about 25 minutes, about $1.65, at most $3.95 with its hard timeout). The fair reading of the table: on signals this clean, the fine-tune's job isn't to beat the rules on accuracy. It's to match them while writing a grounded explanation and a concrete recovery step, which the rules can't, and to keep doing so on runs unlike the ones it trained on.
+Round 2 trains on the template answers, which cost nothing. The DeepSeek rationales were written for round 1's windows, so they stay with that data. `modal run training/modal_app.py::evaluate --run-name <run> --yes` scores the base model on test and hard and the fine-tune on hard, on 4 x L4 (about 25 minutes, about $1.65, at most $3.95 with its hard timeout).
 
 **3. Serve.** Locally with Ollama: put the GGUF next to `deploy/ollama/Modelfile`, then:
 
@@ -378,7 +397,7 @@ Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifac
 - `tasks/update` accepts and ignores input, because a run never waits for input once it has started.
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
 - Kubernetes logs are read whole and then paged; fine for small jobs, to be replaced by archived logs in object storage.
-- The diagnosis data is synthetic: six injected faults on tiny models, and each fault leaves a clear signal, so the rules already score near perfectly. A harder benchmark would hide those signals (no logged learning rate, no loader log line) and add failures with no clean marker, such as slow divergence or a bad shard that only shifts the loss a little.
+- The diagnosis data is synthetic: six injected faults on tiny CPU models. Round 2 hides the easy tells, but its noise is still a model of a cluster, not a real one. The next test is real incident logs, such as BigScience's public BLOOM training logs and the notes the team kept on each loss spike and restart.
 
 ## Cost
 

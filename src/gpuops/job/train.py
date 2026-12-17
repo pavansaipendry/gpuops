@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import random
 import signal
 import sys
 import time
@@ -25,7 +26,7 @@ from gpuops.models import TrainConfig
 
 from .client import IngestClient
 from .data import CharTokenizer, make_corpus
-from .faults import Fault
+from .faults import Fault, corrupt_rows
 from .model import TinyGPT
 
 EXIT_PREEMPTED = 143
@@ -93,9 +94,27 @@ class Trainer:
         ix = torch.randint(len(self.data) - self.cfg.block_size - 1, (self.cfg.batch_size,), generator=gen)
         x = torch.stack([self.data[i : i + self.cfg.block_size] for i in ix])
         y = torch.stack([self.data[i + 1 : i + 1 + self.cfg.block_size] for i in ix])
+        if self.cfg.hard_batch_prob and self._noise(step).random() < self.cfg.hard_batch_prob:
+            x, y = corrupt_rows(x, y, self.tok.vocab_size, gen, self.cfg.hard_batch_frac)
         if self.fault is not None:
             x, y = self.fault.corrupt_batch(step, x, y, self.tok.vocab_size, gen)
         return x, y
+
+    def _noise(self, step: int) -> random.Random:
+        # Seeded by step, like the data, so a resumed run gets the same noise.
+        return random.Random(self.cfg.seed * 7_919 + step * 31 + 5)
+
+    def background_wait(self, step: int) -> None:
+        """Waits a healthy cluster adds: a sync before each checkpoint, and the odd slow step."""
+        cfg = self.cfg
+        rng = random.Random(self.cfg.seed * 104_729 + step)
+        wait = 0.0
+        if cfg.ckpt_pause_s and step % cfg.checkpoint_every == 0:
+            wait += cfg.ckpt_pause_s * rng.uniform(0.4, 1.0)
+        if cfg.hiccup_prob and rng.random() < cfg.hiccup_prob:
+            wait += cfg.hiccup_max_s * rng.uniform(0.2, 1.0)
+        if wait:
+            time.sleep(wait)
 
     def train(self) -> int:
         cfg = self.cfg
@@ -108,6 +127,7 @@ class Trainer:
         while self.step < cfg.max_steps:
             step = self.step + 1
             t0 = time.perf_counter()
+            self.background_wait(step)
             if self.fault is not None:
                 self.fault.before_step(step)
             if self.stop_requested:

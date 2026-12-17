@@ -682,9 +682,64 @@ def test_hard_set_sits_outside_the_training_ranges():
     def faults(specs, kind, key):
         return [s["fault"][key] for s in specs if s["fault"] and s["fault"]["kind"] == kind]
 
-    assert max(faults(hard, "lr_spike", "factor")) < min(faults(train, "lr_spike", "factor"))
+    def spiked_lr(specs):
+        return [
+            s["config"]["lr"] * s["fault"]["factor"] for s in specs if s["fault"] and s["fault"]["kind"] == "lr_spike"
+        ]
+
+    train_lr = spiked_lr(train)
+    assert all(lr < min(train_lr) or lr > max(train_lr) for lr in spiked_lr(hard))
     assert max(faults(hard, "bad_shard", "duration_steps")) < min(faults(train, "bad_shard", "duration_steps"))
-    assert max(faults(hard, "stall", "seconds")) < min(faults(train, "stall", "seconds"))
+    assert max(faults(hard, "bad_shard", "fraction")) < min(faults(train, "bad_shard", "fraction"))
+    single = [s["fault"]["seconds"] for s in train if s["fault"] and s["fault"].get("stall_steps") == 1]
+    hard_single = [s["fault"]["seconds"] for s in hard if s["fault"] and s["fault"].get("stall_steps") == 1]
+    assert max(hard_single) < min(single)
+    assert max(faults(hard, "stall", "stall_steps")) > max(faults(train, "stall", "stall_steps"))
+
+
+def test_v2_faults_leave_no_marker_and_stalls_miss_checkpoints():
+    import random
+
+    specs = dataset.sample_specs(7) + dataset.sample_hard_specs(23)
+    assert all(s["hide_lr"] for s in specs)
+    for s in specs:
+        f = s["fault"]
+        if f and f["kind"] == "stall":
+            assert f["quiet"]
+            every = s["config"]["checkpoint_every"]
+            assert all(step % every for step in range(f["at_step"], f["at_step"] + f["stall_steps"]))
+    assert all(s["config"]["ckpt_pause_s"] > 0 and s["config"]["hiccup_prob"] > 0 for s in specs)
+    rng = random.Random(1)
+    assert dataset._stall_start(rng, 40, 60, 3, 25) % 25 not in (0, 24, 23)
+
+
+def test_hidden_lr_moves_the_onset_to_the_first_step_it_shows():
+    lines = [f"step {i} loss {3.0 - i * 0.01:.4f} grad_norm 1 lr 0.001 step_time 4ms" for i in range(1, 60)]
+    rec = {"config": CONFIG, "exit_code": 0, "lines": lines, "fault": {"kind": "lr_spike", "at_step": 30}}
+    assert dataset.parse_run(rec)[0]["lr"]
+    assert dataset.onset(rec) == 30
+    hidden = {**rec, "hide_lr": True}
+    assert dataset.parse_run(hidden)[0]["lr"] == []
+    assert dataset.onset(hidden) == 31
+    # Nothing in the loss moved, so the run can't be labelled lr_spike.
+    assert not dataset.fault_shows({**hidden, "run_id": "x"})
+
+
+def test_outlier_lines_group_runs_of_steps_and_name_the_median():
+    from gpuops.diagnose.window import outlier_lines
+
+    loss = {s: 2.0 for s in range(1, 101)}
+    loss[40] = 3.0
+    for s in (70, 71, 72):
+        loss[s] = 5.0
+    t = {s: 0.01 for s in range(1, 101)}
+    t[50] = 0.5
+    t[80] = t[81] = 0.2
+    lines = outlier_lines({"loss": loss, "step_time": t})
+    assert lines[0].startswith("slow steps, over 4x the median step time of 10 ms")
+    assert "step 50 (500 ms)" in lines[0] and "steps 80-81 (up to 200 ms)" in lines[0]
+    assert "step 40 (3 against 2)" in lines[1] and "steps 70-72 (up to 5 against 2)" in lines[1]
+    assert outlier_lines({"loss": {s: 2.0 for s in range(1, 50)}, "step_time": {}}) == []
 
 
 def test_hard_windows_all_land_in_the_hard_split_and_bad_healthy_runs_are_dropped():

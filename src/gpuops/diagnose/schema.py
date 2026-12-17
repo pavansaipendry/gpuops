@@ -85,6 +85,9 @@ class DiagnosisInput(BaseModel):
     summary: list[MetricRow] = Field(description="The whole window in equal buckets: mean (max).")
     recent: list[MetricRow] = Field(description="The last few steps, one row each.")
     flags: list[str] = Field(description="Detector findings, one line each.")
+    outliers: list[str] = Field(
+        default_factory=list, description="Slow steps and loss jumps, grouped into runs of consecutive steps."
+    )
     log_tail: list[str] = Field(description="The last log lines.")
 
 

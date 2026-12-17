@@ -1,50 +1,54 @@
 {
-  "generator_version": 1,
-  "windows": 1983,
+  "generator_version": 2,
+  "windows": 2094,
   "splits": {
     "train": {
-      "windows": 1588,
-      "runs": 240,
+      "windows": 1663,
+      "runs": 236,
       "classes": {
-        "bad_shard": 214,
-        "data_stall": 212,
-        "healthy": 616,
-        "lr_spike": 206,
-        "nan_loss": 180,
-        "oom": 80,
-        "preemption": 80
+        "bad_shard": 273,
+        "data_stall": 262,
+        "healthy": 634,
+        "lr_spike": 250,
+        "nan_loss": 136,
+        "oom": 54,
+        "preemption": 54
       }
     },
     "val": {
-      "windows": 198,
-      "runs": 30,
+      "windows": 216,
+      "runs": 31,
       "classes": {
-        "bad_shard": 27,
-        "data_stall": 25,
-        "healthy": 72,
-        "lr_spike": 28,
-        "nan_loss": 26,
-        "oom": 10,
-        "preemption": 10
+        "bad_shard": 34,
+        "data_stall": 34,
+        "healthy": 87,
+        "lr_spike": 33,
+        "nan_loss": 12,
+        "oom": 8,
+        "preemption": 8
       }
     },
     "test": {
-      "windows": 197,
-      "runs": 30,
+      "windows": 215,
+      "runs": 31,
       "classes": {
-        "bad_shard": 25,
-        "data_stall": 26,
-        "healthy": 72,
-        "lr_spike": 28,
-        "nan_loss": 26,
-        "oom": 10,
-        "preemption": 10
+        "bad_shard": 33,
+        "data_stall": 31,
+        "healthy": 87,
+        "lr_spike": 34,
+        "nan_loss": 14,
+        "oom": 8,
+        "preemption": 8
       }
     }
   },
-  "runs": 300,
+  "runs": 298,
+  "dropped_runs": [
+    "ds-lr_spike-000",
+    "ds-lr_spike-008"
+  ],
   "sha256": {
-    "runs.jsonl.gz": "5b810b5a97ec8dac965dd8e03f3d6d9a0d771bb8fd5ee7d277987a77f25d975d",
-    "windows.jsonl.gz": "71eac438f326761dc4829a486f8f54365145784b98494c901ee9836172e6dfc4"
+    "runs.jsonl.gz": "462030d93aa97a73cb874231ed2b0dc200852087b65cd358272464abea105543",
+    "windows.jsonl.gz": "b16cef430a4fd2a4f0cdcb5f66b479e572c64cb94c46d6cd7b7f4c067feeaa18"
   }
 }

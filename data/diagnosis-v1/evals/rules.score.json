@@ -1,0 +1,60 @@
+{
+  "backend": "rules",
+  "split": "test",
+  "score": {
+    "n": 197,
+    "valid": 1.0,
+    "accuracy": 1.0,
+    "macro_f1": 1.0,
+    "action": 1.0,
+    "onset": 0.936,
+    "grounded": 1.0,
+    "latency_ms_p50": 0.1,
+    "latency_ms_p95": 0.1,
+    "per_class": {
+      "healthy": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 72
+      },
+      "lr_spike": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 28
+      },
+      "nan_loss": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 26
+      },
+      "data_stall": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 26
+      },
+      "oom": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 10
+      },
+      "bad_shard": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 25
+      },
+      "preemption": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 10
+      }
+    }
+  },
+  "cost_usd": null
+}

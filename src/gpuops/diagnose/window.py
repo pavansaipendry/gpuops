@@ -33,6 +33,10 @@ STEP_LINE = re.compile(r"^step \d+ loss ")
 # Checkpoint URIs carry machine-specific paths; the file name is all the model needs.
 CKPT_URI = re.compile(r"\b[a-z][a-z0-9+.-]*://\S*/(ckpt-\d+\.pt)\b")
 MAX_LOG_CHARS = 200
+SLOW_FACTOR = 4.0
+JUMP_FACTOR = 1.25
+JUMP_HISTORY = 10
+MAX_OUTLIER_GROUPS = 12
 
 
 def _num(x: float) -> str:
@@ -83,6 +87,65 @@ def _rows(steps: list[int], by_step: Mapping[str, Mapping[int, float]], groups: 
             )
         )
     return rows
+
+
+def _groups(points: list[tuple[int, float, float]]) -> list[list[tuple[int, float, float]]]:
+    """Split (step, value, baseline) points into runs of consecutive steps."""
+    out: list[list[tuple[int, float, float]]] = []
+    for p in points:
+        if out and p[0] == out[-1][-1][0] + 1:
+            out[-1].append(p)
+        else:
+            out.append([p])
+    return out
+
+
+def _pick(groups: list[list[tuple[int, float, float]]]) -> list[list[tuple[int, float, float]]]:
+    """The groups that stand out most in total (a long run of mild steps can outweigh one bad one), in step order."""
+    ranked = sorted(groups, key=lambda g: sum(v / b - 1 for _, v, b in g), reverse=True)[:MAX_OUTLIER_GROUPS]
+    return sorted(ranked, key=lambda g: g[0][0])
+
+
+def _span_label(g: list[tuple[int, float, float]]) -> str:
+    return f"step {g[0][0]}" if len(g) == 1 else f"steps {g[0][0]}-{g[-1][0]}"
+
+
+def outlier_lines(by_step: Mapping[str, Mapping[int, float]]) -> list[str]:
+    """Where single steps stand out: slow steps, and steps whose loss jumped above the steps before.
+
+    The detector reports only the first event of each kind; this lists every notable one, so a
+    reader can tell a lone blip from a run of bad steps, or a slow checkpoint from a stalled loader.
+    """
+    lines = []
+    times = sorted((s, v * 1000) for s, v in by_step.get("step_time", {}).items() if math.isfinite(v))
+    if len(times) >= JUMP_HISTORY:
+        med = statistics.median(v for _, v in times)
+        slow = [(s, v, med) for s, v in times if med > 0 and v > med * SLOW_FACTOR]
+        if slow:
+            parts = [
+                f"{_span_label(g)} ({_num(g[0][1]) if len(g) == 1 else 'up to ' + _num(max(v for _, v, _ in g))} ms)"
+                for g in _pick(_groups(slow))
+            ]
+            head = f"slow steps, over {SLOW_FACTOR:g}x the median step time of {_num(med)} ms: "
+            lines.append(head + ", ".join(parts))
+    losses = sorted(by_step.get("loss", {}).items())
+    jumps = []
+    for i in range(JUMP_HISTORY, len(losses)):
+        step, v = losses[i]
+        history = [x for _, x in losses[i - JUMP_HISTORY : i] if math.isfinite(x)]
+        if not math.isfinite(v) or len(history) < JUMP_HISTORY // 2:
+            continue
+        base = statistics.median(history)
+        if base > 0 and v > base * JUMP_FACTOR:
+            jumps.append((step, v, base))
+    if jumps:
+        parts = []
+        for g in _pick(_groups(jumps)):
+            top = max(g, key=lambda p: p[1])
+            peak = _num(top[1]) if len(g) == 1 else f"up to {_num(top[1])}"
+            parts.append(f"{_span_label(g)} ({peak} against {_num(g[0][2])})")
+        lines.append(f"loss above {JUMP_FACTOR:g}x the median of the {JUMP_HISTORY} steps before: " + ", ".join(parts))
+    return lines
 
 
 def _buckets(steps: list[int], n: int) -> list[list[int]]:
@@ -137,6 +200,7 @@ def build_input(
         summary=_rows(steps, by_step, _buckets(steps, buckets)),
         recent=_rows(steps, by_step, [[s] for s in steps[-recent:]]),
         flags=flags,
+        outliers=outlier_lines(by_step),
         log_tail=tail[-log_lines:],
     )
 
@@ -160,6 +224,7 @@ def render(inp: DiagnosisInput) -> str:
     lines += ["", "Summary, mean (max) per bucket:", *_table(inp.summary)]
     lines += ["", "Most recent steps:", *_table(inp.recent)]
     lines += ["", "Detector flags:", *([f"- {f}" for f in inp.flags] or ["- none"])]
+    lines += ["", "Outlier steps:", *([f"- {o}" for o in inp.outliers] or ["- none"])]
     lines += ["", "Last log lines (per-step metric lines removed):", *(inp.log_tail or ["(none)"])]
     return "\n".join(lines)
 

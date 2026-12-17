@@ -16,5 +16,8 @@ data/diagnosis/teacher/*
 !data/diagnosis/teacher/rationales.jsonl
 data/diagnosis/evals/*.answers.jsonl
 data/diagnosis/evals/*.state.json
+data/diagnosis-v1/sft/
+data/diagnosis-v1/evals/*.answers.jsonl
+data/diagnosis-v1/evals/*.state.json
 training/out/
 *.gguf

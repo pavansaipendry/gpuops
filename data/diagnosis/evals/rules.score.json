@@ -2,57 +2,57 @@
   "backend": "rules",
   "split": "test",
   "score": {
-    "n": 197,
+    "n": 215,
     "valid": 1.0,
-    "accuracy": 1.0,
-    "macro_f1": 1.0,
-    "action": 1.0,
-    "onset": 0.936,
+    "accuracy": 0.372,
+    "macro_f1": 0.543,
+    "action": 0.372,
+    "onset": 0.672,
     "grounded": 1.0,
-    "latency_ms_p50": 0.1,
+    "latency_ms_p50": 0.0,
     "latency_ms_p95": 0.1,
     "per_class": {
       "healthy": {
-        "precision": 1.0,
-        "recall": 1.0,
-        "f1": 1.0,
-        "support": 72
+        "precision": 0.941,
+        "recall": 0.184,
+        "f1": 0.308,
+        "support": 87
       },
       "lr_spike": {
-        "precision": 1.0,
-        "recall": 1.0,
-        "f1": 1.0,
-        "support": 28
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 34
       },
       "nan_loss": {
         "precision": 1.0,
         "recall": 1.0,
         "f1": 1.0,
-        "support": 26
+        "support": 14
       },
       "data_stall": {
-        "precision": 1.0,
-        "recall": 1.0,
-        "f1": 1.0,
-        "support": 26
+        "precision": 0.196,
+        "recall": 0.968,
+        "f1": 0.326,
+        "support": 31
       },
       "oom": {
         "precision": 1.0,
         "recall": 1.0,
         "f1": 1.0,
-        "support": 10
+        "support": 8
       },
       "bad_shard": {
-        "precision": 1.0,
-        "recall": 1.0,
-        "f1": 1.0,
-        "support": 25
+        "precision": 0.267,
+        "recall": 0.121,
+        "f1": 0.167,
+        "support": 33
       },
       "preemption": {
         "precision": 1.0,
         "recall": 1.0,
         "f1": 1.0,
-        "support": 10
+        "support": 8
       }
     }
   },

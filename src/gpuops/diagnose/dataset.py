@@ -26,6 +26,7 @@ import os
 import random
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -38,28 +39,66 @@ from typing import Any
 
 from .schema import FAULT_TO_CLASS, Diagnosis, DiagnosisInput
 from .targets import grounded, template
-from .window import SYSTEM_PROMPT, build_input, render
+from .window import JUMP_FACTOR, JUMP_HISTORY, SYSTEM_PROMPT, build_input, render
 
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
 STEP_RE = re.compile(r"^step (\d+) loss (\S+) grad_norm (\S+) lr (\S+) step_time ([\d.]+|nan|inf)ms$")
 MARKERS = {
     "stall": "waiting for shard",
     "oom": "out of memory",
     "preemption": "received termination notice",
 }
-# Runs per fault kind. OOM and preemption runs end at the fault, so they yield
-# fewer windows each and get more runs.
-ALLOCATION = {None: 45, "lr_spike": 40, "nan": 35, "stall": 40, "bad_shard": 40, "oom": 50, "preemption": 50}
+# Runs per fault kind. The three faults that only show in the numbers get the most runs;
+# OOM and preemption runs end at the fault, so they give fewer windows each.
+ALLOCATION = {None: 55, "lr_spike": 50, "bad_shard": 50, "stall": 50, "nan": 25, "oom": 35, "preemption": 35}
+
+# Version 2 hides the easy tells. The first version scored 100% with plain rules because every fault
+# left a marker: the learning rate column jumped, a stalled loader printed "waiting for shard". Here:
+# - the learning rate is not observed at all (many training loops never log it), so a spike only
+#   shows as what it does to the loss and gradient norm;
+# - stalls are quiet, and every run, healthy or not, has slow steps of its own: a sync before each
+#   checkpoint (up to 1.5 s) and the odd random hiccup (up to 0.6 s);
+# - every run sees the odd messy batch, a single step where part of the batch is garbage, so lone
+#   loss blips are normal and only a run of bad steps is a bad shard.
+# What still separates the classes is the shape: a stall is a slow step that is not a checkpoint, or
+# several slow steps in a row; a bad shard is a burst of high loss that comes back down; an LR spike
+# lifts the loss and keeps it noisy, and shifts the gradient norm. OOM, preemption and NaN keep their
+# honest signals (an exit code, an error, a non-finite loss), because that is what they look like.
 
 
-# -- sampling -------------------------------------------------------------------
+def _noise(rng: random.Random, hard: bool = False) -> dict[str, float]:
+    if hard:
+        return {
+            "ckpt_pause_s": round(rng.uniform(1.0, 2.0), 2),
+            "hiccup_prob": round(rng.uniform(0.02, 0.04), 3),
+            "hiccup_max_s": round(rng.uniform(0.4, 0.7), 2),
+            "hard_batch_prob": round(rng.uniform(0.04, 0.07), 3),
+            "hard_batch_frac": round(rng.uniform(0.25, 0.4), 2),
+        }
+    return {
+        "ckpt_pause_s": round(rng.uniform(0.3, 1.5), 2),
+        "hiccup_prob": round(rng.uniform(0.01, 0.05), 3),
+        "hiccup_max_s": round(rng.uniform(0.2, 0.6), 2),
+        "hard_batch_prob": round(rng.uniform(0.0, 0.04), 3),
+        "hard_batch_frac": round(rng.uniform(0.1, 0.35), 2),
+    }
+
+
+def _stall_start(rng: random.Random, lo: int, hi: int, steps: int, every: int) -> int:
+    """A start step whose stall does not overlap a checkpoint step, so it can't pass for a checkpoint sync."""
+    for _ in range(1000):
+        at = rng.randint(lo, hi)
+        if all(s % every for s in range(at, at + steps)):
+            return at
+    raise ValueError("no stall start clear of checkpoints")
 
 
 def sample_spec(rng: random.Random, kind: str | None, index: int) -> dict[str, Any]:
     max_steps = rng.choice([150, 200, 250])
+    lr = round(10 ** rng.uniform(-3, math.log10(8e-3)), 6)
     config = {
         "max_steps": max_steps,
-        "lr": round(10 ** rng.uniform(-3, math.log10(8e-3)), 6),
+        "lr": lr,
         "batch_size": rng.choice([8, 16, 32]),
         "block_size": rng.choice([32, 64]),
         "n_layer": rng.choice([1, 2, 3]),
@@ -71,17 +110,27 @@ def sample_spec(rng: random.Random, kind: str | None, index: int) -> dict[str, A
         "checkpoint_every": rng.choice([25, 50]),
         "log_every": 1,
         "corpus_chars": 50_000,
+        **_noise(rng),
     }
     fault = None
     if kind is not None:
         fault = {"kind": kind, "at_step": rng.randint(40, max_steps - 30)}
         if kind == "lr_spike":
-            fault["factor"] = round(10 ** rng.uniform(math.log10(8), math.log10(150)), 1)
+            # The learning rate lands somewhere between 0.02 and 0.3, at least 3x the configured one.
+            target = 10 ** rng.uniform(math.log10(2e-2), math.log10(0.3))
+            fault["factor"] = round(max(3.0, target / lr), 1)
         elif kind == "stall":
-            fault["seconds"] = round(rng.uniform(1.5, 5.0), 2)
+            steps = 1 if rng.random() < 0.6 else rng.randint(2, 5)
+            fault.update(
+                stall_steps=steps,
+                seconds=round(rng.uniform(0.8, 5.0) if steps == 1 else rng.uniform(0.35, 1.5), 2),
+                quiet=True,
+                at_step=_stall_start(rng, 40, max_steps - 30, steps, config["checkpoint_every"]),
+            )
         elif kind == "bad_shard":
-            fault["duration_steps"] = rng.randint(5, 40)
-    return {"run_id": f"ds-{kind or 'healthy'}-{index:03d}", "config": config, "fault": fault}
+            fault["duration_steps"] = int(10 ** rng.uniform(math.log10(3), math.log10(30.99)))
+            fault["fraction"] = round(rng.uniform(0.6, 1.0), 2)
+    return {"run_id": f"ds-{kind or 'healthy'}-{index:03d}", "config": config, "fault": fault, "hide_lr": True}
 
 
 def sample_specs(seed: int, scale: float = 1.0) -> list[dict[str, Any]]:
@@ -93,24 +142,27 @@ def sample_specs(seed: int, scale: float = 1.0) -> list[dict[str, Any]]:
     return specs
 
 
-# The hard held-out set: one run per spec, never trained on, built to test whether the
-# model learned the failure patterns or only the ranges it was shown. Everything about it
-# sits outside the training distribution: a deeper model with a different width, context,
-# batch and run length; faults far subtler than any in training (an LR spike of 2-6x where
-# training had 8-150x, a bad shard of 2-4 steps where training had 5-40, a stall under
-# 1.2 s where training had 1.5-5 s); and healthy runs pushed to a higher learning rate
-# with no gradient clipping, so their loss is noisier and the detector fires on noise.
-HARD_ALLOCATION = {None: 24, "lr_spike": 20, "bad_shard": 20, "stall": 8, "nan": 8, "oom": 8, "preemption": 8}
+# The hard held-out set: never trained on, built to test whether the model learned the failure
+# patterns or only the ranges it was shown. Everything about it sits outside the training
+# distribution: a deeper model with a different width, context, batch and run length; more noise
+# (longer checkpoint syncs, more hiccups and messy batches); faults outside the training ranges
+# (LR spikes that land either lower or far higher than in training, 2-step bad shards that
+# corrupt under 60% of each batch, single stalls shorter than any in training and long runs of
+# mildly slow steps); and healthy runs pushed to a higher learning rate with no clipping.
+HARD_ALLOCATION = {None: 24, "lr_spike": 24, "bad_shard": 20, "stall": 12, "nan": 6, "oom": 6, "preemption": 6}
 
 
 def sample_hard_spec(rng: random.Random, kind: str | None, index: int) -> dict[str, Any]:
     max_steps = 300
     noisy = kind is None and index % 2 == 1
+    lr = (
+        round(10 ** rng.uniform(math.log10(4e-3), math.log10(1.2e-2)), 6)
+        if noisy
+        else round(10 ** rng.uniform(math.log10(5e-4), math.log10(4e-3)), 6)
+    )
     config = {
         "max_steps": max_steps,
-        "lr": round(10 ** rng.uniform(math.log10(4e-3), math.log10(1.2e-2)), 6)
-        if noisy
-        else round(10 ** rng.uniform(math.log10(5e-4), math.log10(4e-3)), 6),
+        "lr": lr,
         "batch_size": 24,
         "block_size": 48,
         "n_layer": 4,
@@ -122,18 +174,32 @@ def sample_hard_spec(rng: random.Random, kind: str | None, index: int) -> dict[s
         "checkpoint_every": 40,
         "log_every": 1,
         "corpus_chars": 50_000,
+        **_noise(rng, hard=True),
     }
     fault = None
     if kind is not None:
         fault = {"kind": kind, "at_step": rng.randint(60, max_steps - 40)}
         if kind == "lr_spike":
-            fault["factor"] = round(rng.uniform(2.0, 6.0), 1)
+            low = index % 2 == 0
+            target = 10 ** (
+                rng.uniform(math.log10(1.2e-2), math.log10(2e-2))
+                if low
+                else rng.uniform(math.log10(0.35), math.log10(0.7))
+            )
+            fault["factor"] = round(max(3.0, target / lr), 1)
         elif kind == "stall":
-            fault["seconds"] = round(rng.uniform(0.4, 1.2), 2)
+            steps = 1 if index % 2 == 0 else rng.randint(6, 8)
+            fault.update(
+                stall_steps=steps,
+                seconds=round(rng.uniform(0.6, 0.8) if steps == 1 else rng.uniform(0.25, 0.35), 2),
+                quiet=True,
+                at_step=_stall_start(rng, 60, max_steps - 40, steps, config["checkpoint_every"]),
+            )
         elif kind == "bad_shard":
-            fault["duration_steps"] = rng.randint(2, 4)
+            fault["duration_steps"] = 2
+            fault["fraction"] = round(rng.uniform(0.4, 0.6), 2)
     tag = "noisy" if noisy else (kind or "healthy")
-    return {"run_id": f"hard-{tag}-{index:03d}", "config": config, "fault": fault}
+    return {"run_id": f"hard-{tag}-{index:03d}", "config": config, "fault": fault, "hide_lr": True}
 
 
 def sample_hard_specs(seed: int) -> list[dict[str, Any]]:
@@ -207,13 +273,27 @@ def parse_run(rec: dict[str, Any]) -> tuple[dict[str, list[tuple[int, float]]], 
             if ms > 0:
                 metrics["tokens_per_sec"].append((step, cfg["batch_size"] * cfg["block_size"] / (ms / 1000)))
         lines.append((step, line))
+    if rec.get("hide_lr"):
+        metrics["lr"] = []
     return metrics, lines
 
 
-def _visible(fault: dict | None, end_step: int, logs: list[str]) -> bool:
+def onset(rec: dict[str, Any]) -> int | None:
+    """The first step where the fault shows in what an observer sees.
+
+    An LR spike changes the weights at its step, so with the lr column hidden the first loss it
+    moves is the next step's. Every other fault shows in its own step.
+    """
+    fault = rec["fault"]
+    if not fault:
+        return None
+    return fault["at_step"] + (1 if fault["kind"] == "lr_spike" and rec.get("hide_lr") else 0)
+
+
+def _visible(fault: dict | None, end_step: int, logs: list[str], first: int | None = None) -> bool:
     if not fault:
         return False
-    if end_step >= fault["at_step"]:
+    if end_step >= (first if first is not None else fault["at_step"]):
         return True
     marker = MARKERS.get(fault["kind"])
     return bool(marker and any(marker in line for line in logs))
@@ -227,14 +307,14 @@ def window_ends(rec: dict[str, Any], last: int, rng: random.Random) -> list[int]
     fault = rec["fault"]
     if fault is None:
         return sorted(rng.sample(range(lo, last), min(8, last - lo)))
-    a = fault["at_step"]
+    a = onset(rec) or fault["at_step"]
     ends: set[int] = set()
     pre = range(lo, max(lo, a - 2))
     n_pre = 2 if fault["kind"] in ("oom", "preemption") else 1
     if len(pre):
         ends.update(rng.sample(pre, min(n_pre, len(pre))))
     if fault["kind"] not in ("oom", "preemption"):
-        start = a - 1 if fault["kind"] == "stall" else a
+        start = a - 1 if fault["kind"] == "stall" and not fault.get("quiet") else a
         for d in (0, rng.randint(1, 5), rng.randint(6, 15), rng.randint(16, 40), rng.randint(41, 80)):
             if start + d < last:
                 ends.add(start + d)
@@ -286,7 +366,10 @@ def build_windows(
 
         for tag, end, status, code, logs in cuts:
             end_step = end if end is not None else last
-            visible = _visible(rec["fault"], end_step, logs) or (tag in ("final", "dying") and kind in MARKERS)
+            first = onset(rec)
+            visible = _visible(rec["fault"], end_step, logs, first) or (
+                tag in ("final", "dying") and kind in ("oom", "preemption")
+            )
             cls = FAULT_TO_CLASS[kind] if (kind and visible) else "healthy"
             inp = build_input(
                 run_id=rec["run_id"],
@@ -303,7 +386,7 @@ def build_windows(
                 "split": run_split,
                 "fault": rec["fault"],
                 "end_step": end_step,
-                "label": {"failure_class": cls, "onset_step": rec["fault"]["at_step"] if cls != "healthy" else None},
+                "label": {"failure_class": cls, "onset_step": first if cls != "healthy" else None},
                 "input": inp.model_dump(mode="json"),
             }
 
@@ -321,14 +404,32 @@ def clean_healthy(rec: dict[str, Any]) -> bool:
     )
 
 
+def fault_shows(rec: dict[str, Any]) -> bool:
+    """An LR spike or bad shard must lift the loss above the steps before it, or its label is a guess.
+
+    A small spike can leave training untouched, and then nothing in the run says it happened.
+    The bar is the same one the outlier lines in the input use.
+    """
+    fault = rec["fault"]
+    if not fault or fault["kind"] not in ("lr_spike", "bad_shard"):
+        return True
+    losses = dict(parse_run(rec)[0]["loss"])
+    first = onset(rec) or fault["at_step"]
+    before = [losses[s] for s in range(first - JUMP_HISTORY, first) if s in losses and math.isfinite(losses[s])]
+    span = 10 if fault["kind"] == "lr_spike" else fault.get("duration_steps", 1)
+    after = [losses[s] for s in range(first, first + span) if s in losses]
+    if len(before) < JUMP_HISTORY // 2 or not after:
+        return False
+    return any(not math.isfinite(v) or v > statistics.median(before) * JUMP_FACTOR for v in after)
+
+
 def windows(out: Path, *, seed: int = 11, hard: bool = False) -> Path:
     runs = list(read_jsonl(out / "runs.jsonl.gz"))
-    dropped = []
-    if hard:
-        # The noisy healthy runs sit near the edge of stability. One that diverged on its own
-        # isn't healthy, and there is no class for it, so it leaves the set rather than carry a wrong label.
-        dropped = [r["run_id"] for r in runs if not clean_healthy(r)]
-        runs = [r for r in runs if r["run_id"] not in dropped]
+    # A healthy run that diverged on its own isn't healthy, and there is no class for it; a spike or
+    # shard that left the loss alone has nothing in the run to show for it. Either would carry a
+    # wrong label, so they leave the set.
+    dropped = [r["run_id"] for r in runs if not clean_healthy(r) or not fault_shows(r)]
+    runs = [r for r in runs if r["run_id"] not in dropped]
     rows = list(build_windows(runs, seed=seed, split="hard" if hard else None))
     path = out / "windows.jsonl.gz"
     write_jsonl(path, rows)
@@ -341,8 +442,7 @@ def windows(out: Path, *, seed: int = 11, hard: bool = False) -> Path:
             "classes": dict(sorted(Counter(r["label"]["failure_class"] for r in part).items())),
         }
     stats["runs"] = len({r["run_id"] for r in rows})
-    if hard:
-        stats["dropped_runs"] = dropped
+    stats["dropped_runs"] = dropped
     stats["sha256"] = {p.name: sha256_file(p) for p in (out / "runs.jsonl.gz", path)}
     (out / "manifest.json").write_text(json.dumps(stats, indent=2) + "\n")
     print(json.dumps(stats, indent=2))

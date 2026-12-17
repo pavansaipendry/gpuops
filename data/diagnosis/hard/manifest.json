@@ -1,25 +1,25 @@
 {
-  "generator_version": 1,
-  "windows": 715,
+  "generator_version": 2,
+  "windows": 747,
   "splits": {
     "hard": {
-      "windows": 715,
-      "runs": 96,
+      "windows": 747,
+      "runs": 98,
       "classes": {
-        "bad_shard": 134,
-        "data_stall": 54,
-        "healthy": 304,
-        "lr_spike": 137,
-        "nan_loss": 54,
-        "oom": 16,
-        "preemption": 16
+        "bad_shard": 135,
+        "data_stall": 82,
+        "healthy": 302,
+        "lr_spike": 164,
+        "nan_loss": 40,
+        "oom": 12,
+        "preemption": 12
       }
     }
   },
-  "runs": 96,
+  "runs": 98,
   "dropped_runs": [],
   "sha256": {
-    "runs.jsonl.gz": "832cd7f8f2d02a6b079250cc1afd6cec61be8cd7afbc02d8420847ddbd987dad",
-    "windows.jsonl.gz": "56c13f684130962ec6b2c4c1332bef0bde7db6ce52c848acfe47d08822373fae"
+    "runs.jsonl.gz": "5b065f79d6f95e78227df51e67beca743696854659fe126385e3c15e3de93356",
+    "windows.jsonl.gz": "917f0ab8de4e55ce76fac3888fd9d2e986a6d1d0ce1b22fb313c6e05305f06d8"
   }
 }
