@@ -1,4 +1,4 @@
-"""Score a merged Hugging Face model on the held-out test windows, sharded across GPUs.
+"""Score a Hugging Face model on held-out windows (test, or the hard set), sharded across GPUs.
 
     torchrun --standalone --nproc_per_node=4 training/eval_hf.py run --model training/out/merged --out training/out/eval
     python training/eval_hf.py score --out training/out/eval
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -25,6 +26,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from gpuops.diagnose import evals  # noqa: E402
 from gpuops.diagnose.schema import Diagnosis, DiagnosisInput  # noqa: E402
 from gpuops.diagnose.window import SYSTEM_PROMPT, render  # noqa: E402
+
+FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
+
+
+def parse(text: str) -> Diagnosis:
+    """The model's answer as a Diagnosis. Forgives a Markdown fence or words around the object.
+
+    Ollama constrains decoding to the schema, and plain `generate` doesn't, so an untuned base
+    model would otherwise lose on wrapping alone. Every model here is parsed the same way.
+    """
+    text = FENCE.sub("", text.strip())
+    try:
+        return Diagnosis.model_validate_json(text)
+    except Exception:  # noqa: BLE001 - try the outermost braces before giving up
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        return Diagnosis.model_validate_json(text[start : end + 1])
 
 
 def run(args: argparse.Namespace) -> None:
@@ -45,7 +64,7 @@ def run(args: argparse.Namespace) -> None:
         tok.pad_token = tok.eos_token
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
 
-    rows = evals.test_rows(args.data, "test", args.limit)[rank::world]
+    rows = evals.test_rows(args.data, args.split, args.limit)[rank::world]
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / f"preds.rank{rank}.jsonl").open("w") as fh:
         for start in range(0, len(rows), args.batch_size):
@@ -72,7 +91,7 @@ def run(args: argparse.Namespace) -> None:
                 text = tok.decode(seq, skip_special_tokens=True)
                 pred = {"id": r["id"], "latency_ms": round(per_row_ms, 1)}
                 try:
-                    pred.update(ok=True, diagnosis=Diagnosis.model_validate_json(text).model_dump())
+                    pred.update(ok=True, diagnosis=parse(text).model_dump())
                 except Exception as exc:  # noqa: BLE001 - any parse failure is a scored miss
                     pred.update(ok=False, error=str(exc)[:200])
                 fh.write(json.dumps(pred) + "\n")
@@ -84,7 +103,7 @@ def score(args: argparse.Namespace) -> dict:
     for shard in sorted(args.out.glob("preds.rank*.jsonl")):
         preds += [json.loads(line) for line in shard.read_text().splitlines() if line.strip()]
     ids = {p["id"] for p in preds}
-    rows = [r for r in evals.test_rows(args.data, "test", args.limit) if r["id"] in ids]
+    rows = [r for r in evals.test_rows(args.data, args.split, args.limit) if r["id"] in ids]
     result = evals.score(rows, preds)
     (args.out / "score.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({k: v for k, v in result.items() if k != "per_class"}, indent=2))
@@ -97,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", type=Path, default=Path("training/out/merged"))
     p.add_argument("--data", type=Path, default=Path("data/diagnosis"))
     p.add_argument("--out", type=Path, default=Path("training/out/eval"))
+    p.add_argument("--split", default="test", help="test, or hard with --data data/diagnosis/hard")
     p.add_argument("--limit", type=int, default=None, help="only the first N test windows")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--max-new-tokens", type=int, default=512)

@@ -663,3 +663,65 @@ def test_modal_entrypoints_start_nothing_without_yes(capsys):
         fetch.remote.assert_not_called()
         train.with_options.assert_not_called()
         bench_one.with_options.assert_not_called()
+
+
+def test_hard_set_sits_outside_the_training_ranges():
+    import random
+
+    train = [
+        dataset.sample_spec(random.Random(i), k, i) for i in range(200) for k in ("lr_spike", "bad_shard", "stall")
+    ]
+    hard = dataset.sample_hard_specs(23)
+    assert len(hard) == sum(dataset.HARD_ALLOCATION.values())
+    assert all(h["run_id"].startswith("hard-") for h in hard)
+    train_shapes = {(t["config"]["n_layer"], t["config"]["n_embd"], t["config"]["block_size"]) for t in train}
+    assert all(
+        (h["config"]["n_layer"], h["config"]["n_embd"], h["config"]["block_size"]) not in train_shapes for h in hard
+    )
+
+    def faults(specs, kind, key):
+        return [s["fault"][key] for s in specs if s["fault"] and s["fault"]["kind"] == kind]
+
+    assert max(faults(hard, "lr_spike", "factor")) < min(faults(train, "lr_spike", "factor"))
+    assert max(faults(hard, "bad_shard", "duration_steps")) < min(faults(train, "bad_shard", "duration_steps"))
+    assert max(faults(hard, "stall", "seconds")) < min(faults(train, "stall", "seconds"))
+
+
+def test_hard_windows_all_land_in_the_hard_split_and_bad_healthy_runs_are_dropped():
+    good = {
+        "config": CONFIG,
+        "fault": None,
+        "exit_code": 0,
+        "lines": [
+            "step 1 loss 3.0 grad_norm 1 lr 0.001 step_time 4ms",
+            "step 2 loss 2.0 grad_norm 1 lr 0.001 step_time 4ms",
+        ],
+    }
+    diverged = {
+        **good,
+        "lines": [
+            "step 1 loss 2.0 grad_norm 1 lr 0.001 step_time 4ms",
+            "step 2 loss 9.0 grad_norm 1 lr 0.001 step_time 4ms",
+        ],
+    }
+    assert dataset.clean_healthy(good) and not dataset.clean_healthy(diverged)
+    assert not dataset.clean_healthy({**good, "exit_code": 1})
+    rows = list(dataset.build_windows([{**good, "run_id": "hard-healthy-000", "config": CONFIG}], split="hard"))
+    assert rows and {r["split"] for r in rows} == {"hard"}
+
+
+def test_gpu_eval_parses_wrapped_json_the_same_for_every_model():
+    eval_hf = _load_training("eval_hf")
+    d = Diagnosis(
+        failure_class="healthy",
+        onset_step=None,
+        evidence=["step 5 loss 2.1"],
+        root_cause="Fine.",
+        action="continue",
+        recommended_action="Keep going.",
+        confidence=0.9,
+    ).model_dump_json()
+    for text in (d, f"```json\n{d}\n```", f"Here it is: {d} Hope that helps."):
+        assert eval_hf.parse(text).failure_class == "healthy"
+    with pytest.raises(Exception):  # noqa: B017 - any validation error is a scored miss
+        eval_hf.parse("no json here")

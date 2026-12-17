@@ -3,6 +3,8 @@
     python -m gpuops.diagnose.dataset generate --out data/diagnosis     # runs the jobs (CPU, free)
     python -m gpuops.diagnose.dataset windows  --out data/diagnosis     # cuts runs into labelled windows
     python -m gpuops.diagnose.dataset sft      --out data/diagnosis [--rationales rationales.jsonl]
+    python -m gpuops.diagnose.dataset generate --hard --seed 23 --out data/diagnosis/hard   # held-out, never trained on
+    python -m gpuops.diagnose.dataset windows  --hard --out data/diagnosis/hard
 
 `generate` launches the built-in training job as plain subprocesses with a
 sampled config and an injected fault, and keeps everything it printed. Each
@@ -91,6 +93,54 @@ def sample_specs(seed: int, scale: float = 1.0) -> list[dict[str, Any]]:
     return specs
 
 
+# The hard held-out set: one run per spec, never trained on, built to test whether the
+# model learned the failure patterns or only the ranges it was shown. Everything about it
+# sits outside the training distribution: a deeper model with a different width, context,
+# batch and run length; faults far subtler than any in training (an LR spike of 2-6x where
+# training had 8-150x, a bad shard of 2-4 steps where training had 5-40, a stall under
+# 1.2 s where training had 1.5-5 s); and healthy runs pushed to a higher learning rate
+# with no gradient clipping, so their loss is noisier and the detector fires on noise.
+HARD_ALLOCATION = {None: 24, "lr_spike": 20, "bad_shard": 20, "stall": 8, "nan": 8, "oom": 8, "preemption": 8}
+
+
+def sample_hard_spec(rng: random.Random, kind: str | None, index: int) -> dict[str, Any]:
+    max_steps = 300
+    noisy = kind is None and index % 2 == 1
+    config = {
+        "max_steps": max_steps,
+        "lr": round(10 ** rng.uniform(math.log10(4e-3), math.log10(1.2e-2)), 6)
+        if noisy
+        else round(10 ** rng.uniform(math.log10(5e-4), math.log10(4e-3)), 6),
+        "batch_size": 24,
+        "block_size": 48,
+        "n_layer": 4,
+        "n_head": 2,
+        "n_embd": 48,
+        "grad_clip": None,
+        "weight_decay": 0.0,
+        "seed": rng.randrange(10_000, 20_000),
+        "checkpoint_every": 40,
+        "log_every": 1,
+        "corpus_chars": 50_000,
+    }
+    fault = None
+    if kind is not None:
+        fault = {"kind": kind, "at_step": rng.randint(60, max_steps - 40)}
+        if kind == "lr_spike":
+            fault["factor"] = round(rng.uniform(2.0, 6.0), 1)
+        elif kind == "stall":
+            fault["seconds"] = round(rng.uniform(0.4, 1.2), 2)
+        elif kind == "bad_shard":
+            fault["duration_steps"] = rng.randint(2, 4)
+    tag = "noisy" if noisy else (kind or "healthy")
+    return {"run_id": f"hard-{tag}-{index:03d}", "config": config, "fault": fault}
+
+
+def sample_hard_specs(seed: int) -> list[dict[str, Any]]:
+    rng = random.Random(seed)
+    return [sample_hard_spec(rng, kind, i) for kind, n in HARD_ALLOCATION.items() for i in range(n)]
+
+
 # -- running --------------------------------------------------------------------
 
 
@@ -113,9 +163,9 @@ def run_job(spec: dict[str, Any], timeout: float = 300.0, scratch: Path | None =
     return {**spec, "exit_code": code, "seconds": round(time.monotonic() - t0, 2), "lines": out.splitlines()}
 
 
-def generate(out: Path, *, seed: int = 7, scale: float = 1.0, workers: int = 4) -> Path:
+def generate(out: Path, *, seed: int = 7, scale: float = 1.0, workers: int = 4, hard: bool = False) -> Path:
     out.mkdir(parents=True, exist_ok=True)
-    specs = sample_specs(seed, scale)
+    specs = sample_hard_specs(seed) if hard else sample_specs(seed, scale)
     path = out / "runs.jsonl.gz"
     done: dict[str, dict] = {}
     if path.exists():
@@ -202,7 +252,10 @@ def split_for(run_id: str, kind: str | None, by_kind: dict[str | None, list[str]
     return "test" if rank < n_test else "val" if rank < n_test + n_val else "train"
 
 
-def build_windows(runs: Iterable[dict[str, Any]], *, seed: int = 11) -> Iterator[dict[str, Any]]:
+def build_windows(
+    runs: Iterable[dict[str, Any]], *, seed: int = 11, split: str | None = None
+) -> Iterator[dict[str, Any]]:
+    """Cut runs into labelled windows. `split` puts every window in one split (the hard set)."""
     runs = list(runs)
     by_kind: dict[str | None, list[str]] = {}
     for r in runs:
@@ -217,7 +270,7 @@ def build_windows(runs: Iterable[dict[str, Any]], *, seed: int = 11) -> Iterator
         if not metrics["loss"]:
             continue
         kind = rec["fault"]["kind"] if rec["fault"] else None
-        split = split_for(rec["run_id"], kind, by_kind)
+        run_split = split or split_for(rec["run_id"], kind, by_kind)
         last = metrics["loss"][-1][0]
         exit_code = rec["exit_code"]
         final_status = "succeeded" if exit_code == 0 else "failed"
@@ -247,7 +300,7 @@ def build_windows(runs: Iterable[dict[str, Any]], *, seed: int = 11) -> Iterator
             yield {
                 "id": f"{rec['run_id']}:{tag}",
                 "run_id": rec["run_id"],
-                "split": split,
+                "split": run_split,
                 "fault": rec["fault"],
                 "end_step": end_step,
                 "label": {"failure_class": cls, "onset_step": rec["fault"]["at_step"] if cls != "healthy" else None},
@@ -255,12 +308,32 @@ def build_windows(runs: Iterable[dict[str, Any]], *, seed: int = 11) -> Iterator
             }
 
 
-def windows(out: Path, *, seed: int = 11) -> Path:
-    rows = list(build_windows(read_jsonl(out / "runs.jsonl.gz"), seed=seed))
+def clean_healthy(rec: dict[str, Any]) -> bool:
+    """A healthy-labelled run must really be healthy: it finished, its loss stayed finite and fell."""
+    if rec["fault"] is not None:
+        return True
+    losses = parse_run(rec)[0]["loss"]
+    return (
+        rec["exit_code"] == 0
+        and bool(losses)
+        and all(math.isfinite(v) for _, v in losses)
+        and losses[-1][1] < losses[0][1]
+    )
+
+
+def windows(out: Path, *, seed: int = 11, hard: bool = False) -> Path:
+    runs = list(read_jsonl(out / "runs.jsonl.gz"))
+    dropped = []
+    if hard:
+        # The noisy healthy runs sit near the edge of stability. One that diverged on its own
+        # isn't healthy, and there is no class for it, so it leaves the set rather than carry a wrong label.
+        dropped = [r["run_id"] for r in runs if not clean_healthy(r)]
+        runs = [r for r in runs if r["run_id"] not in dropped]
+    rows = list(build_windows(runs, seed=seed, split="hard" if hard else None))
     path = out / "windows.jsonl.gz"
     write_jsonl(path, rows)
     stats: dict[str, Any] = {"generator_version": GENERATOR_VERSION, "windows": len(rows), "splits": {}}
-    for split in ("train", "val", "test"):
+    for split in ("hard",) if hard else ("train", "val", "test"):
         part = [r for r in rows if r["split"] == split]
         stats["splits"][split] = {
             "windows": len(part),
@@ -268,6 +341,8 @@ def windows(out: Path, *, seed: int = 11) -> Path:
             "classes": dict(sorted(Counter(r["label"]["failure_class"] for r in part).items())),
         }
     stats["runs"] = len({r["run_id"] for r in rows})
+    if hard:
+        stats["dropped_runs"] = dropped
     stats["sha256"] = {p.name: sha256_file(p) for p in (out / "runs.jsonl.gz", path)}
     (out / "manifest.json").write_text(json.dumps(stats, indent=2) + "\n")
     print(json.dumps(stats, indent=2))
@@ -379,16 +454,18 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--seed", type=int, default=7)
     g.add_argument("--scale", type=float, default=1.0, help="multiply the number of runs per kind")
     g.add_argument("--workers", type=int, default=4)
+    g.add_argument("--hard", action="store_true", help="the hard held-out set (use --out data/diagnosis/hard)")
     w = sub.add_parser("windows", help="cut runs into labelled windows")
     w.add_argument("--out", type=Path, default=Path("data/diagnosis"))
+    w.add_argument("--hard", action="store_true", help="put every window in the `hard` split")
     s = sub.add_parser("sft", help="write chat-format train/val/test files")
     s.add_argument("--out", type=Path, default=Path("data/diagnosis"))
     s.add_argument("--rationales", type=Path, default=None, help="teacher output from gpuops.diagnose.teacher")
     args = p.parse_args(argv)
     if args.cmd == "generate":
-        generate(args.out, seed=args.seed, scale=args.scale, workers=args.workers)
+        generate(args.out, seed=args.seed, scale=args.scale, workers=args.workers, hard=args.hard)
     elif args.cmd == "windows":
-        windows(args.out)
+        windows(args.out, hard=args.hard)
     else:
         sft(args.out, args.rationales)
     return 0

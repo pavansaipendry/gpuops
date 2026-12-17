@@ -308,6 +308,25 @@ Scaling, measured by `bench` on Modal on December 17, 2026 (QLoRA on `unsloth/Ll
 
 Four GPUs train 3.7 times as fast as one, keeping 92% of linear scaling. The loss comes from the end of each step, where DDP all-reduces the LoRA gradients over PCIe (the L4s have no NVLink), and from the smaller per-GPU batch: a global batch of 16 leaves each of 4 GPUs only 4 examples per step. Raw numbers are in `training/results/scaling.json`.
 
+**Results, and why a perfect score needs a second look.** The 4 x L4 fine-tune on `unsloth/Llama-3.2-3B-Instruct` took 19.2 minutes (16.5 of them training) and scored the 197 test windows perfectly. So does the rules baseline, which is the real finding: on this simulator every fault leaves an explicit signal (the logged learning rate jumps, the loss goes non-finite, the loader prints that it is waiting, the process prints that it was preempted), and a few thresholds catch all of them.
+
+| Model | Set | Accuracy | Macro-F1 | Valid JSON | Onset | Grounded |
+|---|---|---|---|---|---|---|
+| Rules | test (197) | 1.0 | 1.0 | 1.0 | 0.936 | 1.0 |
+| Rules | hard (715) | 0.99 | 0.995 | 1.0 | 0.955 | 1.0 |
+| Llama 3.2 3B, untuned | test (197) | | | | | |
+| Llama 3.2 3B, untuned | hard (715) | | | | | |
+| Fine-tuned, 4 x L4 | test (197) | 1.0 | 1.0 | 1.0 | | |
+| Fine-tuned, 4 x L4 | hard (715) | | | | | |
+
+How the score was checked:
+
+- **No leakage between splits.** Splits are by run, stratified by fault kind. No run appears in two splits, no two windows in different splits have the same input (with the run id taken out), no train and test runs share a config apart from the seed, and no two runs share their first 30 steps.
+- **A hard held-out set** (`data/diagnosis/hard/`, 96 runs, 715 windows, never trained on): a deeper model with a different width, context, batch and run length than any training run; faults far below the training ranges (LR spikes of 2 to 6x against 8 to 150x in training, bad shards of 2 to 4 steps against 5 to 40, stalls under 1.2 s against 1.5 to 5 s); and healthy runs at a higher learning rate with no clipping, so the detector fires on noise. Healthy runs that diverged on their own would carry a wrong label, so the generator drops them (none did this time). Rebuild it for free with `python -m gpuops.diagnose.dataset generate --hard --seed 23 --out data/diagnosis/hard` and `windows --hard`.
+- **The untuned base model** on the same prompts, to show what fine-tuning bought. Every model's answer is parsed the same way, forgiving a Markdown fence around the JSON, so the base model doesn't lose on wrapping alone.
+
+`modal run training/modal_app.py::evaluate --run-name <run> --yes` scores the base model on test and hard and the fine-tune on hard, on 4 x L4 (about 25 minutes, about $1.65, at most $3.95 with its hard timeout). The fair reading of the table: on signals this clean, the fine-tune's job isn't to beat the rules on accuracy. It's to match them while writing a grounded explanation and a concrete recovery step, which the rules can't, and to keep doing so on runs unlike the ones it trained on.
+
 **3. Serve.** Locally with Ollama: put the GGUF next to `deploy/ollama/Modelfile`, then:
 
 ```bash
@@ -359,7 +378,7 @@ Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifac
 - `tasks/update` accepts and ignores input, because a run never waits for input once it has started.
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
 - Kubernetes logs are read whole and then paged; fine for small jobs, to be replaced by archived logs in object storage.
-- The diagnosis data is synthetic: six injected faults on one tiny model. The DDP training and sharded eval have been run end to end with 2 processes on the CPU (gloo) with a tiny stand-in model to check the code path, but not yet on Modal GPUs with Llama 3.2.
+- The diagnosis data is synthetic: six injected faults on tiny models, and each fault leaves a clear signal, so the rules already score near perfectly. A harder benchmark would hide those signals (no logged learning rate, no loader log line) and add failures with no clean marker, such as slow divergence or a bad shard that only shifts the loss a little.
 
 ## Cost
 

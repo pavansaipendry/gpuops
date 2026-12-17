@@ -91,7 +91,7 @@ train_image = (
     .add_local_dir(
         REPO / "data" / "diagnosis",
         str(REMOTE_REPO / "data" / "diagnosis"),
-        ignore=["runs.jsonl.gz", "sft", "teacher", "evals"],
+        ignore=["runs.jsonl.gz", "**/runs.jsonl.gz", "sft", "teacher", "evals"],
     )
 )
 
@@ -269,6 +269,44 @@ def bench_one(sft: dict[str, bytes], steps: int, model: str = DEFAULT_MODEL) -> 
         ]
     )
     return json.loads((out / "bench.json").read_text())
+
+
+EVAL_SETS = {"test": REMOTE_REPO / "data" / "diagnosis", "hard": REMOTE_REPO / "data" / "diagnosis" / "hard"}
+
+
+@app.function(
+    image=train_image,
+    gpu="L4:4",
+    cpu=10,
+    memory=65536,
+    volumes={VOL: volume},
+    secrets=[modal.Secret.from_name("huggingface")],
+    timeout=60 * 60,
+)
+def evaluate_run(run_name: str) -> dict:
+    """Score the untuned base model on test and hard, and the fine-tune on hard, sharded across GPUs."""
+    run = VOL / "runs" / run_name
+    if not (run / "merged").exists():
+        raise RuntimeError(f"no fine-tuned model at runs/{run_name} in the volume; check the run name")
+    base = json.loads((run / "train_meta.json").read_text())["base_model"]
+    n = _gpu_count()
+    torchrun = ["torchrun", "--standalone", f"--nproc_per_node={n}"]
+    jobs = [("base", base, "test"), ("base", base, "hard"), ("finetuned", str(run / "merged"), "hard")]
+    scores: dict[str, dict] = {}
+    for who, model_dir, split in jobs:
+        out = run / "evals" / f"{who}-{split}"
+        if out.exists():
+            shutil.rmtree(out)
+        common = ["--data", str(EVAL_SETS[split]), "--split", split, "--out", str(out)]
+        t0 = time.time()
+        _sh([*torchrun, "training/eval_hf.py", "run", "--model", model_dir, *common])
+        _sh([sys.executable, "training/eval_hf.py", "score", *common])
+        scores[f"{who}-{split}"] = {
+            **json.loads((out / "score.json").read_text()),
+            "minutes": round((time.time() - t0) / 60, 1),
+        }
+        volume.commit()
+    return {"run": run_name, "base_model": base, "gpus": n, "scores": scores}
 
 
 @app.function(image=export_image, cpu=4, memory=24576, volumes={VOL: volume}, timeout=30 * 60)
@@ -458,3 +496,32 @@ def bench(counts: str = "1,2,4", gpu: str = "L4", steps: int = 40, model: str = 
     (results / "scaling.md").write_text(table + "\n")
     print("\n" + table)
     print("\nsaved training/results/scaling.json and scaling.md")
+
+
+@app.local_entrypoint()
+def evaluate(run_name: str, gpus: int = 4, gpu: str = "L4", timeout_min: int = 60, yes: bool = False):
+    """Baselines for a finished run: the base model before fine-tuning, and both models on the hard set."""
+    cpu, mem = _resources(gpus)
+    rate = _rate_per_s(gpu, gpus, cpu, mem / 1024)
+    expected_min = 25  # three passes over 197 + 715 + 715 windows; the base model writes longer answers
+    print(f"\nevaluate {run_name}: base model on test and hard, fine-tune on hard, {gpus} x {gpu}")
+    print(f"rough estimate: {expected_min} minutes, about ${rate * expected_min * 60:.2f}")
+    print(f"most it can cost: ${rate * timeout_min * 60:.2f} (hard timeout of {timeout_min} minutes)")
+    if not _confirm(yes, f"training/modal_app.py::evaluate --run-name {run_name}"):
+        return
+    print(f"logs: `modal app logs {app.app_id} -f`", flush=True)
+    result = evaluate_run.with_options(gpu=f"{gpu}:{gpus}", cpu=cpu, memory=mem, timeout=timeout_min * 60).remote(
+        run_name
+    )
+    results = REPO / "training" / "results"
+    results.mkdir(exist_ok=True)
+    path = results / f"{run_name}.baselines.json"
+    path.write_text(json.dumps(result, indent=2) + "\n")
+    lines = ["| Model | Set | Accuracy | Macro-F1 | Valid JSON | Onset | Grounded |", "|---|---|---|---|---|---|---|"]
+    for key, s in result["scores"].items():
+        who, split = key.split("-")
+        lines.append(
+            f"| {who} | {split} | {s['accuracy']} | {s['macro_f1']} | {s['valid']} | {s['onset']} | {s['grounded']} |"
+        )
+    print("\n" + "\n".join(lines))
+    print(f"\nsaved {path.relative_to(REPO)}")
