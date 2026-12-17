@@ -1,0 +1,48 @@
+{
+  "gpu": "L4",
+  "steps": 40,
+  "runs": [
+    {
+      "world_size": 1,
+      "gpu": "NVIDIA L4",
+      "per_device_batch": 4,
+      "grad_accum": 4,
+      "global_batch": 16,
+      "precision": "bf16",
+      "train_runtime_s": 645.6,
+      "timed_steps": 34,
+      "seconds_per_step": 15.97,
+      "samples_per_s": 1.0,
+      "tokens_per_s": 1341.2,
+      "tokens_per_s_per_gpu": 1341.2
+    },
+    {
+      "world_size": 2,
+      "gpu": "NVIDIA L4",
+      "per_device_batch": 4,
+      "grad_accum": 2,
+      "global_batch": 16,
+      "precision": "bf16",
+      "train_runtime_s": 341.1,
+      "timed_steps": 34,
+      "seconds_per_step": 8.295,
+      "samples_per_s": 1.93,
+      "tokens_per_s": 2582.3,
+      "tokens_per_s_per_gpu": 1291.2
+    },
+    {
+      "world_size": 4,
+      "gpu": "NVIDIA L4",
+      "per_device_batch": 4,
+      "grad_accum": 1,
+      "global_batch": 16,
+      "precision": "bf16",
+      "train_runtime_s": 181.0,
+      "timed_steps": 34,
+      "seconds_per_step": 4.321,
+      "samples_per_s": 3.7,
+      "tokens_per_s": 4956.7,
+      "tokens_per_s_per_gpu": 1239.2
+    }
+  ]
+}
