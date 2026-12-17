@@ -45,13 +45,44 @@ class Settings:
     k8s_namespace: str = "gpuops-jobs"
     k8s_image: str = "gpuops-job:dev"
     k8s_queue: str | None = None
-    """Kueue LocalQueue name. When set, Jobs are created suspended and Kueue admits them."""
+    """Kueue LocalQueue name. When set, Jobs are created suspended and Kueue admits them.
+    `{team}` is replaced with the caller's team, so `team-{team}` gives each team its own quota."""
 
     k8s_job_secret: str | None = None
     """Secret whose keys become env vars in every job pod (for example S3 credentials)."""
 
     stall_seconds: float = 120.0
     """A running job that reports no metrics for this long is flagged as stalled."""
+
+    # -- Phase 2: auth, budgets, approvals ------------------------------------------------
+
+    public_url: str = "http://127.0.0.1:8000/mcp"
+    """This server's MCP endpoint as clients see it. Used as the OAuth resource identifier."""
+
+    auth_issuer: str | None = None
+    """OAuth issuer (for Keycloak, the realm URL). Setting it turns on bearer-token auth over HTTP."""
+
+    auth_jwks_url: str | None = None
+    """Where to fetch the issuer's signing keys. Default: `{auth_issuer}/protocol/openid-connect/certs`."""
+
+    auth_audience: str = "gpuops"
+    """The `aud` a token must carry to be accepted here."""
+
+    state_keys: tuple[str, ...] = ()
+    """Keys that seal multi-round-trip `requestState`. Every replica needs the same ones; empty
+    means a key held by this process only, which is fine for stdio and a single HTTP worker."""
+
+    price_book: str | None = None
+    """Path to a JSON price book. Default: a free `cpu` class plus an example GPU class."""
+
+    default_budget_usd: float = 5.0
+    """Spending limit for a caller that has no budget set yet."""
+
+    approval_usd: float = 0.0
+    """Launches whose worst-case cost is above this ask the user first. 0 means every paid launch asks."""
+
+    sweep_seconds: float = 15.0
+    """How often a serving process reconciles active runs, enforcing time caps and settling costs."""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -70,6 +101,17 @@ class Settings:
             "k8s_job_secret": os.environ.get("GPUOPS_K8S_JOB_SECRET") or None,
             "stall_seconds": float(_env("GPUOPS_STALL_SECONDS", str(cls.stall_seconds))),
         }
+        kwargs.update(
+            public_url=_env("GPUOPS_PUBLIC_URL", cls.public_url),
+            auth_issuer=os.environ.get("GPUOPS_AUTH_ISSUER") or None,
+            auth_jwks_url=os.environ.get("GPUOPS_AUTH_JWKS_URL") or None,
+            auth_audience=_env("GPUOPS_AUTH_AUDIENCE", cls.auth_audience),
+            state_keys=tuple(k for k in _env("GPUOPS_STATE_KEYS", "").split(",") if k),
+            price_book=os.environ.get("GPUOPS_PRICE_BOOK") or None,
+            default_budget_usd=float(_env("GPUOPS_DEFAULT_BUDGET_USD", str(cls.default_budget_usd))),
+            approval_usd=float(_env("GPUOPS_APPROVAL_USD", str(cls.approval_usd))),
+            sweep_seconds=float(_env("GPUOPS_SWEEP_SECONDS", str(cls.sweep_seconds))),
+        )
         if secret := os.environ.get("GPUOPS_INGEST_SECRET"):
             kwargs["ingest_secret"] = secret
         return cls(**kwargs)  # type: ignore[arg-type]

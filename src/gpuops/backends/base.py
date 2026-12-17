@@ -27,6 +27,11 @@ class JobSpec:
     env: dict[str, str] = field(default_factory=dict)
     cpu: str = "1"
     memory: str = "1Gi"
+    gpus: int = 0
+    team: str | None = None
+    """The caller's team, used to pick a per-team queue where the backend has queues."""
+    max_seconds: float | None = None
+    """The run's time cap. Backends that can enforce it themselves should, as a second guard."""
 
 
 @dataclass(frozen=True)

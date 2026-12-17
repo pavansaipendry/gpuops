@@ -1,0 +1,266 @@
+{
+  "realm": "gpuops",
+  "enabled": true,
+  "sslRequired": "external",
+  "accessTokenLifespan": 900,
+  "roles": {
+    "realm": [
+      {
+        "name": "gpu-spender",
+        "description": "May launch runs that cost money (gets the gpu:spend scope)."
+      },
+      {
+        "name": "gpuops-admin",
+        "description": "Sees every run and sets budgets (gets the admin scope)."
+      }
+    ]
+  },
+  "groups": [
+    {
+      "name": "vision"
+    },
+    {
+      "name": "nlp"
+    }
+  ],
+  "clientScopes": [
+    {
+      "name": "basic",
+      "description": "Subject claim",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Subject claim"
+      },
+      "protocolMappers": [
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "gpuops",
+      "description": "Tokens for the gpuops server",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Tokens for the gpuops server"
+      },
+      "protocolMappers": [
+        {
+          "name": "gpuops-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "gpuops",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "true",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "runs:read",
+      "description": "Read your training runs",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Read your training runs"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "runs:write",
+      "description": "Launch, cancel and roll back your training runs",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Launch, cancel and roll back your training runs"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "gpu:spend",
+      "description": "Spend money on GPU runs, within your budget",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Spend money on GPU runs, within your budget"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "admin",
+      "description": "Administer gpuops: every run, every budget",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Administer gpuops: every run, every budget"
+      },
+      "protocolMappers": []
+    }
+  ],
+  "clientScopeMappings": {},
+  "scopeMappings": [
+    {
+      "clientScope": "gpu:spend",
+      "roles": [
+        "gpu-spender"
+      ]
+    },
+    {
+      "clientScope": "admin",
+      "roles": [
+        "gpuops-admin"
+      ]
+    }
+  ],
+  "defaultDefaultClientScopes": [
+    "basic",
+    "gpuops"
+  ],
+  "defaultOptionalClientScopes": [
+    "runs:read",
+    "runs:write",
+    "gpu:spend",
+    "admin"
+  ],
+  "clients": [
+    {
+      "clientId": "gpuops-mcp",
+      "name": "MCP clients (Claude, Inspector)",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "implicitFlowEnabled": false,
+      "redirectUris": [
+        "http://127.0.0.1/*",
+        "http://localhost/*",
+        "https://claude.ai/api/mcp/auth_callback"
+      ],
+      "webOrigins": [
+        "+"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "fullScopeAllowed": true,
+      "defaultClientScopes": [
+        "basic",
+        "gpuops"
+      ],
+      "optionalClientScopes": [
+        "runs:read",
+        "runs:write",
+        "gpu:spend",
+        "admin"
+      ]
+    },
+    {
+      "clientId": "gpuops-dev",
+      "name": "Local testing only: password grant",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "fullScopeAllowed": true,
+      "defaultClientScopes": [
+        "basic",
+        "gpuops"
+      ],
+      "optionalClientScopes": [
+        "runs:read",
+        "runs:write",
+        "gpu:spend",
+        "admin"
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "alice@example.test",
+      "firstName": "Alice",
+      "lastName": "Demo",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "alice-dev-only",
+          "temporary": false
+        }
+      ],
+      "groups": [
+        "/vision"
+      ],
+      "realmRoles": [
+        "gpu-spender"
+      ]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "bob@example.test",
+      "firstName": "Bob",
+      "lastName": "Demo",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "bob-dev-only",
+          "temporary": false
+        }
+      ],
+      "groups": [
+        "/nlp"
+      ],
+      "realmRoles": []
+    },
+    {
+      "username": "root",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "root@example.test",
+      "firstName": "Root",
+      "lastName": "Demo",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "root-dev-only",
+          "temporary": false
+        }
+      ],
+      "groups": [],
+      "realmRoles": [
+        "gpuops-admin",
+        "gpu-spender"
+      ]
+    }
+  ]
+}

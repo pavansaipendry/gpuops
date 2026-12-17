@@ -44,14 +44,21 @@ Demo: inject an LR spike; the agent spots it, finds the last healthy checkpoint 
 
 ### Phase 2: Real infra (week 4, $0)
 
-- [ ] Stateless Streamable HTTP with 2 replicas behind a load balancer
-- [ ] Keycloak OAuth with scopes; tools filtered by scope
-- [ ] Budget ledger and `estimate_cost`
-- [ ] MRTR approval with signed `requestState`
-- [ ] Tasks extension, with the plain-result fallback
-- [ ] Kueue quotas per team
+- [x] Stateless Streamable HTTP; two replicas sharing a database and state keys (tested in one process; a load-balanced deploy moves to Phase 5)
+- [x] Keycloak OAuth with scopes; tools filtered by scope (tested against a live Keycloak 26.4 with `deploy/keycloak/realm-gpuops.json`)
+- [x] Budget ledger and `estimate_cost`, with time caps and settlement
+- [x] MRTR approval with signed `requestState`, single use
+- [x] Tasks extension, with the plain-result fallback
+- [x] Kueue quotas per team (`deploy/k8s/kueue-teams.yaml`; not yet applied to a live cluster)
 
-Demo: an over-threshold launch pauses for approval; runs are tasks that survive a client restart.
+Demo: an over-threshold launch pauses for approval; runs are tasks that survive a client restart. Both are tests in `tests/test_mcp_auth.py`.
+
+What changed from the plan while building it:
+
+- The approval is a hidden, resolver-filled parameter, not a tool argument, so the model cannot approve its own spend. The SDK seals it into `requestState` bound to the user, the tool and its exact arguments; gpuops adds a table of used approvals so each one works once, across replicas.
+- The user is only asked when their answer could matter. A caller without `gpu:spend`, or a run that does not fit the budget, is refused without a prompt.
+- The time cap is enforced twice: by a sweeper on every replica, and by `activeDeadlineSeconds` on the Kubernetes Job.
+- Over HTTP without sign-in, gpuops refuses to listen beyond localhost unless told to, because every caller would hold every scope.
 
 ### Phase 3: Train the diagnostician (weeks 5 to 6, about $9.50 of API credit)
 

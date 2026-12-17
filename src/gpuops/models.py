@@ -73,6 +73,13 @@ class Run(BaseModel):
     last_metric_at: float | None = None
     last_step: int | None = Field(default=None, description="Highest step that reported a metric.")
     last_loss: float | str | None = None
+    owner: str = Field(default="local", description="Who launched the run.")
+    team: str | None = None
+    resource_class: str = "cpu"
+    estimate_usd: float = Field(default=0.0, description="Expected cost when the run was launched.")
+    max_usd: float = Field(default=0.0, description="Most the run can cost before its time cap stops it.")
+    max_seconds: float | None = Field(default=None, description="Time cap; the run is stopped after this.")
+    approved_usd: float | None = Field(default=None, description="Amount the user approved, if approval was asked.")
 
 
 class RunList(BaseModel):
@@ -176,3 +183,50 @@ class QueueView(BaseModel):
 
 def to_dict(model: BaseModel) -> dict[str, Any]:
     return model.model_dump(mode="json")
+
+
+class ResourceClass(BaseModel):
+    """A kind of machine a run can ask for, with its price and how fast it trains."""
+
+    name: str
+    hourly_usd: float = Field(ge=0)
+    effective_flops: float = Field(gt=0, description="Sustained training FLOP/s, used to estimate run time.")
+    backends: list[str] = Field(description="Backends that can provide this class.")
+    cpu: str | None = None
+    memory: str | None = None
+    gpus: int = 0
+    description: str = ""
+
+    @property
+    def paid(self) -> bool:
+        return self.hourly_usd > 0
+
+
+class CostEstimate(BaseModel):
+    resource_class: str
+    hourly_usd: float
+    params: int = Field(description="Model parameters, approximately.")
+    estimated_seconds: float
+    estimated_usd: float
+    max_seconds: float = Field(description="The run is stopped at this time cap.")
+    max_usd: float = Field(description="Worst case: the price of running until the time cap.")
+    budget_remaining_usd: float | None = None
+    within_budget: bool = True
+    needs_approval: bool = False
+
+
+class Budget(BaseModel):
+    subject: str
+    limit_usd: float
+    spent_usd: float = Field(description="Settled cost of finished runs.")
+    held_usd: float = Field(description="Worst-case cost reserved for runs still going.")
+    remaining_usd: float
+
+
+class TaskInfo(BaseModel):
+    id: str
+    subject: str
+    tool: str
+    run_id: str
+    created_at: float
+    ttl_ms: int | None = None

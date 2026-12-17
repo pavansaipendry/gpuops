@@ -23,6 +23,9 @@ TOOLS = {
     "query_metrics",
     "detect_anomalies",
     "rollback_run",
+    "estimate_cost",
+    "get_budget",
+    "set_budget",
 }
 
 
@@ -42,6 +45,9 @@ async def test_tools_are_listed_with_schemas_and_hints(client):
     assert tools["detect_anomalies"].annotations.read_only_hint is True
     assert tools["cancel_run"].annotations.destructive_hint is True
     assert tools["launch_run"].annotations.read_only_hint is False
+    # The approval is asked of the user, never filled in by the model.
+    assert "approval" not in tools["launch_run"].input_schema["properties"]
+    assert "approval" not in tools["rollback_run"].input_schema["properties"]
 
 
 async def test_speaks_the_2026_protocol(client):

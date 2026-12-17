@@ -57,12 +57,21 @@ class RunStore:
         fault: FaultSpec | None = None,
         parent_run_id: str | None = None,
         resume_checkpoint_id: str | None = None,
+        owner: str = "local",
+        team: str | None = None,
+        resource_class: str = "cpu",
+        estimate_usd: float = 0.0,
+        max_usd: float = 0.0,
+        max_seconds: float | None = None,
+        approved_usd: float | None = None,
+        run_id: str | None = None,
     ) -> Run:
-        run_id = new_id("run")
+        run_id = run_id or new_id("run")
         now = time.time()
         self.db.execute(
             "INSERT INTO runs (id, name, status, backend, config, fault, parent_run_id, resume_checkpoint_id,"
-            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " created_at, owner, team, resource_class, estimate_usd, max_usd, max_seconds, approved_usd)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 name,
@@ -73,6 +82,13 @@ class RunStore:
                 parent_run_id,
                 resume_checkpoint_id,
                 now,
+                owner,
+                team,
+                resource_class,
+                estimate_usd,
+                max_usd,
+                max_seconds,
+                approved_usd,
             ),
         )
         return self.get_run(run_id)
@@ -99,6 +115,13 @@ class RunStore:
             last_metric_at=row["last_metric_at"],
             last_step=last["step"] if last else None,
             last_loss=_value(last) if last else None,
+            owner=row["owner"],
+            team=row["team"],
+            resource_class=row["resource_class"],
+            estimate_usd=row["estimate_usd"],
+            max_usd=row["max_usd"],
+            max_seconds=row["max_seconds"],
+            approved_usd=row["approved_usd"],
         )
 
     def get_run(self, run_id: str) -> Run:
@@ -113,16 +136,20 @@ class RunStore:
             raise NotFound(f"no run with id {run_id!r}")
         return row["backend_ref"]
 
-    def list_runs(self, *, status: Iterable[RunStatus] | None = None, limit: int = 50) -> list[Run]:
+    def list_runs(
+        self, *, status: Iterable[RunStatus] | None = None, limit: int = 50, owner: str | None = None
+    ) -> list[Run]:
+        where: list[str] = []
+        params: list[Any] = []
         if status:
             values = [s.value for s in status]
-            marks = ", ".join("?" for _ in values)
-            rows = self.db.fetchall(
-                f"SELECT * FROM runs WHERE status IN ({marks}) ORDER BY created_at DESC LIMIT ?",
-                (*values, limit),
-            )
-        else:
-            rows = self.db.fetchall("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,))
+            where.append(f"status IN ({', '.join('?' for _ in values)})")
+            params += values
+        if owner is not None:
+            where.append("owner = ?")
+            params.append(owner)
+        clause = f"WHERE {' AND '.join(where)} " if where else ""
+        rows = self.db.fetchall(f"SELECT * FROM runs {clause}ORDER BY created_at DESC LIMIT ?", (*params, limit))
         return [self._row_to_run(r) for r in rows]
 
     def mark_started(self, run_id: str, backend_ref: str) -> None:

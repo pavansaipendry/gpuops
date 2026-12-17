@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpuops.backends.base import JobSpec, JobState
-from gpuops.backends.kubernetes import QUEUE_LABEL, RUN_LABEL, KubernetesBackend, job_name
+from gpuops.backends.kubernetes import QUEUE_LABEL, RUN_LABEL, TEAM_LABEL, KubernetesBackend, job_name
 from gpuops.backends.local import LocalBackend
 
 
@@ -146,6 +146,21 @@ def test_manifest_is_locked_down_and_queued():
     assert container["resources"]["limits"] == {"cpu": "2", "memory": "2Gi"}
     assert container["envFrom"] == [{"secretRef": {"name": "s3-creds"}}]
     assert container["securityContext"]["allowPrivilegeEscalation"] is False
+
+
+def test_manifest_uses_the_team_queue_gpus_and_time_cap():
+    kb = KubernetesBackend("jobs", "img:1", queue="gpuops-{team}", batch_api=FakeBatch(), core_api=FakeCore())
+    m = kb.manifest(JobSpec(run_id="run-1", argv=["true"], gpus=1, team="Vision Team", max_seconds=600.5))
+    labels = m["metadata"]["labels"]
+    assert labels[QUEUE_LABEL] == "gpuops-vision-team"
+    assert labels[TEAM_LABEL] == "vision-team"
+    assert m["spec"]["suspend"] is True
+    assert m["spec"]["activeDeadlineSeconds"] == 601
+    limits = m["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]
+    assert limits["nvidia.com/gpu"] == "1"
+    no_team = kb.manifest(JobSpec(run_id="run-2", argv=["true"]))
+    assert no_team["metadata"]["labels"][QUEUE_LABEL] == "gpuops-default"
+    assert "activeDeadlineSeconds" not in no_team["spec"]
 
 
 def test_manifest_without_queue_is_not_suspended():

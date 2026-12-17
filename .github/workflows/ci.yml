@@ -40,3 +40,26 @@ jobs:
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[dev]"
       - run: pytest -q -m torch
+
+  keycloak:
+    # Sign-in against a real Keycloak with the repo's realm imported.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: >
+          docker run -d --name kc -p 127.0.0.1:8081:8080
+          -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin
+          -v "$PWD/deploy/keycloak:/opt/keycloak/data/import:ro"
+          keycloak/keycloak:26.4 start-dev --import-realm
+      - run: pip install -e ".[dev]"
+      - run: |
+          for i in $(seq 1 90); do
+            curl -sf http://127.0.0.1:8081/realms/gpuops/.well-known/openid-configuration && break
+            sleep 2
+          done
+      - run: pytest -q tests/test_keycloak.py
+        env:
+          GPUOPS_TEST_KEYCLOAK_URL: http://127.0.0.1:8081

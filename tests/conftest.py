@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import socket
 from dataclasses import dataclass, field
@@ -66,7 +67,7 @@ def db(request: pytest.FixtureRequest, tmp_path: Path):
         database = Database(f"sqlite:///{tmp_path / 'gpuops.db'}")
     else:
         database = Database(os.environ["GPUOPS_TEST_POSTGRES_URL"])
-        for table in ("checkpoints", "metrics", "runs"):
+        for table in ("checkpoints", "metrics", "ledger", "budgets", "tasks", "used_approvals", "runs"):
             database.execute(f"DROP TABLE IF EXISTS {table}")
     database.migrate()
     yield database
@@ -78,10 +79,32 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+PRICE_BOOK = [
+    {
+        "name": "cpu",
+        "hourly_usd": 0.0,
+        "effective_flops": 4e10,
+        "backends": ["fake", "local", "kubernetes"],
+        "description": "free",
+    },
+    {
+        "name": "gpu-test",
+        "hourly_usd": 3.6,
+        "effective_flops": 4e10,
+        "backends": ["fake"],
+        "gpus": 1,
+        "description": "a paid class for tests: a tenth of a cent a second",
+    },
+]
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     port = free_port()
+    book = tmp_path / "prices.json"
+    book.write_text(json.dumps(PRICE_BOOK))
     return Settings(
+        price_book=str(book),
         database_url=f"sqlite:///{tmp_path / 'gpuops.db'}",
         artifact_root=str(tmp_path / "artifacts"),
         local_job_dir=str(tmp_path / "jobs"),

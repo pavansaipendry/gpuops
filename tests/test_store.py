@@ -1,4 +1,5 @@
 import math
+import sqlite3
 
 import pytest
 
@@ -88,3 +89,32 @@ def test_list_runs_filters_by_status(store):
     store.set_status(b.id, RunStatus.FAILED)
     assert [r.id for r in store.list_runs(status=[RunStatus.QUEUED])] == [a.id]
     assert {r.id for r in store.list_runs()} == {a.id, b.id}
+
+
+def test_a_phase_one_database_is_upgraded_in_place(tmp_path):
+    """Databases made before budgets existed gain the new columns, and old runs read as free and local."""
+    from gpuops.db import Database
+    from gpuops.store import RunStore
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute(
+        "CREATE TABLE runs (id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL, backend TEXT NOT NULL,"
+        " backend_ref TEXT, config TEXT NOT NULL, fault TEXT, parent_run_id TEXT REFERENCES runs(id),"
+        " resume_checkpoint_id TEXT, exit_code INTEGER, message TEXT, created_at REAL NOT NULL,"
+        " started_at REAL, finished_at REAL, last_metric_at REAL)"
+    )
+    old.execute(
+        "INSERT INTO runs (id, name, status, backend, config, created_at) VALUES"
+        " ('run-old', 'legacy', 'succeeded', 'local', '{}', 1.0)"
+    )
+    old.commit()
+    old.close()
+
+    db = Database(f"sqlite:///{path}")
+    db.migrate()
+    db.migrate()  # twice is harmless
+    run = RunStore(db).get_run("run-old")
+    assert run.owner == "local" and run.resource_class == "cpu" and run.max_usd == 0
+    assert {"owner", "team", "max_usd", "approved_usd"} <= set(db.columns("runs"))
+    db.close()

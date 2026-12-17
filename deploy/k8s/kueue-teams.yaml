@@ -1,0 +1,112 @@
+# Per-team queues: each team gets its own guaranteed share, and can borrow what the
+# others leave idle. Install Kueue first, then:
+#   kubectl apply -f deploy/k8s/kueue-teams.yaml
+#   export GPUOPS_K8S_QUEUE='gpuops-{team}'
+# gpuops fills {team} from the caller's token (the team claim, or their first group), and
+# runs with no team go to gpuops-default. Add a block per team you create in Keycloak.
+# Check the apiVersion against the Kueue release you install.
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: cpu
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: gpu
+spec:
+  nodeLabels:
+    nvidia.com/gpu.present: "true"
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: gpuops-default
+spec:
+  cohort: gpuops
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory"]
+      flavors:
+        - name: cpu
+          resources:
+            - name: cpu
+              nominalQuota: 2
+            - name: memory
+              nominalQuota: 4Gi
+    - coveredResources: ["nvidia.com/gpu"]
+      flavors:
+        - name: gpu
+          resources:
+            - name: nvidia.com/gpu
+              nominalQuota: 0
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: gpuops-default
+  namespace: gpuops-jobs
+spec:
+  clusterQueue: gpuops-default
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: gpuops-vision
+spec:
+  cohort: gpuops
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory"]
+      flavors:
+        - name: cpu
+          resources:
+            - name: cpu
+              nominalQuota: 2
+            - name: memory
+              nominalQuota: 4Gi
+    - coveredResources: ["nvidia.com/gpu"]
+      flavors:
+        - name: gpu
+          resources:
+            - name: nvidia.com/gpu
+              nominalQuota: 1
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: gpuops-vision
+  namespace: gpuops-jobs
+spec:
+  clusterQueue: gpuops-vision
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: gpuops-nlp
+spec:
+  cohort: gpuops
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory"]
+      flavors:
+        - name: cpu
+          resources:
+            - name: cpu
+              nominalQuota: 2
+            - name: memory
+              nominalQuota: 4Gi
+    - coveredResources: ["nvidia.com/gpu"]
+      flavors:
+        - name: gpu
+          resources:
+            - name: nvidia.com/gpu
+              nominalQuota: 1
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: gpuops-nlp
+  namespace: gpuops-jobs
+spec:
+  clusterQueue: gpuops-nlp

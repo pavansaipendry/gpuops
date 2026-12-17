@@ -6,6 +6,7 @@ namespace. The caller's credentials never reach the cluster.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -13,6 +14,23 @@ from .base import BackendError, JobSpec, JobState, JobStatus, LogChunk
 
 RUN_LABEL = "gpuops.dev/run-id"
 QUEUE_LABEL = "kueue.x-k8s.io/queue-name"
+
+
+TEAM_LABEL = "gpuops.dev/team"
+GPU_RESOURCE = "nvidia.com/gpu"
+
+
+def queue_for(template: str | None, team: str | None) -> str | None:
+    """Fill `{team}` in the queue template. A run with no team goes to the `default` team's queue."""
+    if not template:
+        return None
+    # Queue names are DNS names: no underscores or dots.
+    return template.replace("{team}", _label_value(team or "default").replace("_", "-").replace(".", "-"))
+
+
+def _label_value(value: str) -> str:
+    cleaned = "".join(c if c.isalnum() or c in "-_." else "-" for c in value.lower())
+    return cleaned.strip("-_.")[:63] or "default"
 
 
 def job_name(run_id: str) -> str:
@@ -55,9 +73,14 @@ class KubernetesBackend:
         """The Job object for `spec`, as a plain dict (easy to test, easy to log)."""
         argv = ["python" if a == "{python}" else a for a in spec.argv]
         labels = {RUN_LABEL: spec.run_id, "app.kubernetes.io/managed-by": "gpuops"}
-        if self.queue:
-            labels[QUEUE_LABEL] = self.queue
-        resources = {"cpu": spec.cpu, "memory": spec.memory}
+        if spec.team:
+            labels[TEAM_LABEL] = _label_value(spec.team)
+        queue = queue_for(self.queue, spec.team)
+        if queue:
+            labels[QUEUE_LABEL] = queue
+        resources: dict[str, Any] = {"cpu": spec.cpu, "memory": spec.memory}
+        if spec.gpus:
+            resources[GPU_RESOURCE] = str(spec.gpus)
         container: dict[str, Any] = {
             "name": "train",
             "image": self.image,
@@ -75,8 +98,11 @@ class KubernetesBackend:
             "metadata": {"name": job_name(spec.run_id), "namespace": self.namespace, "labels": labels},
             "spec": {
                 # Kueue un-suspends the Job when the queue admits it.
-                "suspend": bool(self.queue),
+                "suspend": bool(queue),
                 "backoffLimit": 0,
+                # A second time cap that holds even if every gpuops replica is down. Kubernetes
+                # pauses this clock while Kueue keeps the Job suspended.
+                **({"activeDeadlineSeconds": math.ceil(spec.max_seconds)} if spec.max_seconds else {}),
                 "ttlSecondsAfterFinished": self.ttl,
                 "template": {
                     "metadata": {"labels": {RUN_LABEL: spec.run_id}},

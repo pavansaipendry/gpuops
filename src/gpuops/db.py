@@ -59,6 +59,53 @@ SCHEMA = [
         UNIQUE (run_id, step)
     )
     """,
+    # Phase 2: who owns a run, what it may cost, and the money ledger behind that.
+    """
+    CREATE TABLE IF NOT EXISTS budgets (
+        subject TEXT PRIMARY KEY,
+        limit_usd REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ledger (
+        run_id TEXT NOT NULL REFERENCES runs(id),
+        kind TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        amount_usd REAL NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY (run_id, kind)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ledger_subject_idx ON ledger (subject)",
+    """
+    CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        subject TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs(id),
+        created_at REAL NOT NULL,
+        ttl_ms INTEGER
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS used_approvals (
+        digest TEXT PRIMARY KEY,
+        created_at REAL NOT NULL
+    )
+    """,
+]
+
+# Columns added after a table first shipped. `migrate` adds whichever are missing, so an
+# existing database upgrades in place.
+ADDED_COLUMNS = [
+    ("runs", "owner", "TEXT NOT NULL DEFAULT 'local'"),
+    ("runs", "team", "TEXT"),
+    ("runs", "resource_class", "TEXT NOT NULL DEFAULT 'cpu'"),
+    ("runs", "estimate_usd", "REAL NOT NULL DEFAULT 0"),
+    ("runs", "max_usd", "REAL NOT NULL DEFAULT 0"),
+    ("runs", "max_seconds", "REAL"),
+    ("runs", "approved_usd", "REAL"),
 ]
 
 
@@ -93,9 +140,23 @@ class Database:
 
     def migrate(self) -> None:
         for statement in SCHEMA:
-            if self.dialect == "postgres":
-                statement = statement.replace(" REAL", " DOUBLE PRECISION")
-            self.execute(statement)
+            self.execute(self._types(statement))
+        for table, column, decl in ADDED_COLUMNS:
+            if column not in self.columns(table):
+                self.execute(self._types(f"ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+        self.execute("CREATE INDEX IF NOT EXISTS runs_owner_idx ON runs (owner)")
+
+    def _types(self, statement: str) -> str:
+        return statement.replace(" REAL", " DOUBLE PRECISION") if self.dialect == "postgres" else statement
+
+    def columns(self, table: str) -> set[str]:
+        if self.dialect == "postgres":
+            rows = self.fetchall(
+                "SELECT column_name AS name FROM information_schema.columns WHERE table_name = ?", (table,)
+            )
+        else:
+            rows = self.fetchall(f"PRAGMA table_info({table})")
+        return {r["name"] for r in rows}
 
     def _sql(self, sql: str) -> str:
         return sql.replace("?", "%s") if self.dialect == "postgres" else sql
@@ -131,7 +192,7 @@ class Database:
                 with self._conn.transaction():
                     yield
             else:
-                self._conn.execute("BEGIN")
+                self._conn.execute("BEGIN IMMEDIATE")
                 try:
                     yield
                 except BaseException:
