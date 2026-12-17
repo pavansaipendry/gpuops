@@ -131,21 +131,46 @@ def _base_path(model: str) -> Path:
 # -- remote functions ---------------------------------------------------------------------
 
 
-@app.function(image=train_image, volumes={VOL: volume}, secrets=[modal.Secret.from_name("huggingface")], timeout=1800)
+BASE_PATTERNS = ("*.json", "*.safetensors", "*.jinja", "tokenizer*")
+
+
+@app.function(
+    image=train_image,
+    cpu=2,
+    memory=4096,
+    volumes={VOL: volume},
+    secrets=[modal.Secret.from_name("huggingface")],
+    timeout=1800,
+)
 def fetch_base(model: str = DEFAULT_MODEL) -> str:
-    """Download the base model once into the volume, on a CPU container, so GPUs never wait on it."""
-    from huggingface_hub import snapshot_download
+    """Download the base model once into the volume, on a CPU container, so GPUs never wait on it.
+
+    Goes file by file and prints each one, so a long download never looks like a hang in the logs.
+    """
+    from fnmatch import fnmatch
+
+    from huggingface_hub import HfApi, hf_hub_download
 
     dest = _base_path(model)
-    if (dest / "config.json").exists():
+    marker = dest / ".download-complete"  # written last, so a cut-off download is never taken as done
+    if marker.exists():
+        print(f"base model already in the volume at {dest}", flush=True)
         return str(dest)
-    snapshot_download(
-        model,
-        local_dir=dest,
-        token=os.environ["HF_TOKEN"],
-        allow_patterns=["*.json", "*.safetensors", "*.jinja", "tokenizer*"],
-    )
+    token = os.environ["HF_TOKEN"]
+    info = HfApi().model_info(model, token=token, files_metadata=True)
+    files = [f for f in info.siblings if any(fnmatch(f.rfilename, pat) for pat in BASE_PATTERNS)]
+    total = sum(f.size or 0 for f in files)
+    print(f"downloading {model}: {len(files)} files, {total / 1e9:.1f} GB", flush=True)
+    t0, done = time.time(), 0
+    for i, f in enumerate(files, 1):
+        hf_hub_download(model, f.rfilename, local_dir=dest, token=token)
+        done += f.size or 0
+        mins = (time.time() - t0) / 60
+        gb = f"{done / 1e9:.1f} of {total / 1e9:.1f} GB"
+        print(f"  [{i}/{len(files)}] {f.rfilename}: {gb}, {mins:.1f} min", flush=True)
+    marker.write_text(model + "\n")
     volume.commit()
+    print(f"base model saved to the volume in {(time.time() - t0) / 60:.1f} min", flush=True)
     return str(dest)
 
 
@@ -314,11 +339,17 @@ def _resources(gpus: int) -> tuple[float, int]:
     return 2.0 + 2.0 * gpus, 16384 * gpus
 
 
-def _confirm(yes: bool) -> None:
+def _confirm(yes: bool, command: str) -> bool:
+    """Without --yes, show the estimate and stop. Nothing has been billed at this point.
+
+    This used to ask y/N, but `modal run` draws its progress spinner over the prompt, so the
+    question never showed and the run sat waiting for an answer nobody knew was asked.
+    """
     if yes:
-        return
-    if input("Start it? This bills your Modal account. [y/N] ").strip().lower() not in ("y", "yes"):
-        raise SystemExit("not started")
+        return True
+    print("\nNothing started and nothing billed. To start it, run the same command with --yes added:")
+    print(f"  modal run {command} --yes")
+    return False
 
 
 @app.local_entrypoint()
@@ -351,13 +382,17 @@ def main(
         f"most it can cost: ${rate * timeout_min * 60 + export_worst:.2f} "
         f"(hard timeout of {timeout_min} minutes, plus at most ${export_worst:.2f} for the CPU export)"
     )
-    _confirm(yes)
+    if not _confirm(yes, "training/modal_app.py::main"):
+        return
 
+    print("\nstep 1: base model into the Modal volume (a CPU container; about 6 GB, first run only)", flush=True)
     print(fetch_base.remote(model))
     cores, mib = _resources(gpus)
+    print(f"step 2: training on {gpus} x {gpu}; follow it with `modal app logs {app.app_id} -f`", flush=True)
     result = train.with_options(gpu=f"{gpu}:{gpus}", cpu=cores, memory=mib, timeout=timeout_min * 60).remote(
         sft, run_name, model, epochs
     )
+    print("step 3: exporting GGUF on a CPU container", flush=True)
     gguf = export.remote(run_name)
     results = REPO / "training" / "results"
     results.mkdir(exist_ok=True)
@@ -385,9 +420,12 @@ def bench(counts: str = "1,2,4", gpu: str = "L4", steps: int = 40, model: str = 
         worst += rate * 30 * 60
     print(f"\nscaling bench on {gpu}: {ns} GPUs, {steps} steps each, run side by side")
     print(f"rough estimate: about ${total:.2f}; most it can cost: ${worst:.2f} (30-minute timeout each)")
-    _confirm(yes)
+    if not _confirm(yes, "training/modal_app.py::bench"):
+        return
 
+    print("\nstep 1: base model into the Modal volume (a CPU container; about 6 GB, first run only)", flush=True)
     print(fetch_base.remote(model))
+    print(f"step 2: {len(ns)} GPU containers at once; logs: `modal app logs {app.app_id} -f`", flush=True)
     calls = []
     for n in ns:
         cpu, mem = _resources(n)

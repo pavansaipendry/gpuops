@@ -290,12 +290,13 @@ modal secret create huggingface HF_TOKEN=<your token>    # after accepting the L
 Then:
 
 ```bash
-modal run training/modal_app.py::bench                   # optional: the scaling table below, about $1.40
-modal run training/modal_app.py::main                    # train on 4 x L4, score, export GGUF, about $2.20
+modal run training/modal_app.py::bench                   # prints the cost, starts nothing
+caffeinate -i modal run training/modal_app.py::bench --yes   # the scaling table below, about $1.40
+caffeinate -i modal run training/modal_app.py::main --yes    # train on 4 x L4, score, export GGUF, about $2.20
 modal volume get gpuops-train runs/<run>/gpuops-diagnose-q8_0.gguf deploy/ollama/gpuops-diagnose-q8_0.gguf
 ```
 
-`--gpus 2 --gpu A10` picks another shape; `--timeout-min` overrides the hard timeout. Before anything starts, each command prints the hourly rate, a rough estimate and the most it can cost, then asks. The training container has a hard timeout of twice the rough estimate (at least 45 minutes), and Modal stops it there, so the default 4 x L4 run cannot cost more than about $4.60. The estimates use Modal's December 2026 prices and a guessed throughput; `bench` replaces the guess with a measured one. Results land in `training/results/`; commit them.
+`--gpus 2 --gpu A10` picks another shape; `--timeout-min` overrides the hard timeout. Each command prints the hourly rate, a rough estimate and the most it can cost; without `--yes` it stops there and bills nothing. (It doesn't ask y/N, because `modal run` draws its spinner over the prompt.) `caffeinate -i` keeps a Mac awake, since `modal run` stops the app if the laptop disconnects; leave it off on Linux. The training container has a hard timeout of twice the rough estimate (at least 45 minutes), and Modal stops it there, so the default 4 x L4 run cannot cost more than about $4.60. The estimates use Modal's December 2026 prices and a guessed throughput; `bench` replaces the guess with a measured one. Results land in `training/results/`; commit them.
 
 Scaling, measured by `bench` (40 optimizer steps at a fixed global batch of 16, the first 5 left out as warmup):
 

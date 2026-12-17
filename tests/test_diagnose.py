@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import httpx
 import pytest
@@ -642,3 +643,23 @@ def test_modal_cost_estimate_bounds():
     assert math.isclose(rate, 4 * 0.000206 + cpu * 0.0000131 + 64 * 0.00000222)
     with pytest.raises(SystemExit, match="unknown GPU"):
         app._rate_per_s("H900", 1, 2, 16)
+
+
+def test_modal_entrypoints_start_nothing_without_yes(capsys):
+    """`modal run` draws a spinner over input(), so there is no prompt: no --yes means a dry run."""
+    pytest.importorskip("modal")
+    app = _load_training("modal_app")
+    assert app._confirm(True, "x") is True
+    assert app._confirm(False, "training/modal_app.py::main") is False
+    assert "modal run training/modal_app.py::main --yes" in capsys.readouterr().out
+    for entry in (app.main, app.bench):
+        with (
+            mock.patch.object(app, "_build_sft", return_value={"train.jsonl": b"x" * 3000}),
+            mock.patch.object(app, "fetch_base") as fetch,
+            mock.patch.object(app, "train") as train,
+            mock.patch.object(app, "bench_one") as bench_one,
+        ):
+            entry.info.raw_f()
+        fetch.remote.assert_not_called()
+        train.with_options.assert_not_called()
+        bench_one.with_options.assert_not_called()
