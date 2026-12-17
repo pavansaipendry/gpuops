@@ -249,7 +249,8 @@ def main(argv: list[str] | None = None) -> int:
             spent = runner.spent
         print(f"spent ${spent:.2f} (recorded at the highest rate, so the bill can be lower)")
     counts = collect(args.data, raws, work / "rationales.jsonl")
-    print(f"rationales: {counts}. Next: python -m gpuops.diagnose.dataset sft --rationales {work / 'rationales.jsonl'}")
+    print(f"rationales: {counts}, written to {work / 'rationales.jsonl'}")
+    print("Next: commit that file; `modal run training/modal_app.py::main` builds the training set from it.")
     return 0
 
 
