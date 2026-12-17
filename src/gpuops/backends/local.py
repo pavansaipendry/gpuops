@@ -63,7 +63,9 @@ class LocalBackend:
             "--",
             *argv,
         ]
-        env = {**os.environ, **spec.env}
+        # stdout and stderr share one log file, so keep Python unbuffered or the two
+        # streams land out of order (stderr first, stdout only when a buffer fills).
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", **spec.env}
         try:
             proc = subprocess.Popen(
                 cmd,
