@@ -1,0 +1,178 @@
+"""Typed shapes shared by the store, the service and the MCP tools.
+
+Tool outputs are these models, so every tool publishes an outputSchema.
+"""
+
+from __future__ import annotations
+
+import math
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class RunStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def terminal(self) -> bool:
+        return self in (RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED)
+
+
+FaultKind = Literal["lr_spike", "nan", "stall", "oom", "bad_shard", "preemption"]
+
+
+class FaultSpec(BaseModel):
+    """A failure to inject into a run. The injected fault is the run's ground-truth label."""
+
+    kind: FaultKind
+    at_step: int = Field(ge=1, description="Training step at which the fault starts.")
+    factor: float = Field(default=50.0, description="lr_spike: multiply the LR by this.")
+    duration_steps: int = Field(default=20, ge=1, description="bad_shard: how many steps get garbage data.")
+    seconds: float = Field(default=30.0, ge=0, description="stall: how long the data loader hangs.")
+
+
+class TrainConfig(BaseModel):
+    """Hyperparameters for the built-in char-level GPT job."""
+
+    max_steps: int = Field(default=300, ge=1, le=1_000_000)
+    batch_size: int = Field(default=16, ge=1, le=4096)
+    block_size: int = Field(default=64, ge=8, le=4096)
+    n_layer: int = Field(default=2, ge=1, le=48)
+    n_head: int = Field(default=2, ge=1, le=64)
+    n_embd: int = Field(default=64, ge=8, le=4096)
+    lr: float = Field(default=3e-3, gt=0, le=10)
+    weight_decay: float = Field(default=0.0, ge=0)
+    grad_clip: float | None = Field(default=None, gt=0)
+    seed: int = 1337
+    checkpoint_every: int = Field(default=50, ge=1)
+    log_every: int = Field(default=1, ge=1)
+    flush_every: int = Field(default=10, ge=1, description="Send metrics to the ingest API every N steps.")
+    corpus_chars: int = Field(default=200_000, ge=1000)
+
+
+class Run(BaseModel):
+    id: str
+    name: str
+    status: RunStatus
+    backend: str
+    config: TrainConfig
+    fault: FaultSpec | None = None
+    parent_run_id: str | None = None
+    resume_checkpoint_id: str | None = None
+    exit_code: int | None = None
+    message: str | None = None
+    created_at: float
+    started_at: float | None = None
+    finished_at: float | None = None
+    last_metric_at: float | None = None
+    last_step: int | None = Field(default=None, description="Highest step that reported a metric.")
+    last_loss: float | str | None = None
+
+
+class RunList(BaseModel):
+    runs: list[Run]
+
+
+class Checkpoint(BaseModel):
+    id: str
+    run_id: str
+    step: int
+    loss: float | str | None = None
+    uri: str
+    sha256: str
+    size_bytes: int
+    created_at: float
+
+
+class CheckpointList(BaseModel):
+    run_id: str
+    checkpoints: list[Checkpoint]
+    lineage: list[str] = Field(description="This run's ancestors, oldest first, ending with the run itself.")
+
+
+def encode_value(value: float | None) -> float | str | None:
+    """JSON has no NaN or Infinity, so non-finite values travel as strings."""
+    if value is None or math.isfinite(value):
+        return value
+    if math.isnan(value):
+        return "nan"
+    return "inf" if value > 0 else "-inf"
+
+
+def decode_value(value: float | str | None) -> float | None:
+    if value is None or isinstance(value, float | int):
+        return None if value is None else float(value)
+    return float(value)
+
+
+class MetricPoint(BaseModel):
+    step: int
+    value: float | str = Field(description="A number, or 'nan' / 'inf' / '-inf'.")
+
+
+class MetricSeries(BaseModel):
+    run_id: str
+    key: str
+    points: list[MetricPoint]
+    next_since: int | None = Field(default=None, description="Pass as `since` to read the next page.")
+
+
+class MetricsQuery(BaseModel):
+    run_id: str
+    series: list[MetricSeries]
+    keys_available: list[str]
+
+
+AnomalyKind = Literal["non_finite", "loss_spike", "loss_divergence", "grad_norm_spike", "throughput_drop", "stalled"]
+
+
+class Anomaly(BaseModel):
+    kind: AnomalyKind
+    metric: str
+    step: int | None
+    value: float | str | None = None
+    baseline: float | None = Field(default=None, description="Rolling median before the anomaly.")
+    zscore: float | None = None
+    severity: Literal["warning", "critical"]
+    message: str
+
+
+class DetectionReport(BaseModel):
+    run_id: str
+    status: RunStatus
+    healthy: bool
+    first_bad_step: int | None
+    anomalies: list[Anomaly]
+    last_healthy_checkpoint: Checkpoint | None = Field(
+        default=None, description="Newest checkpoint saved before the first anomaly."
+    )
+
+
+class LogPage(BaseModel):
+    run_id: str
+    lines: list[str]
+    next_since: int
+    eof: bool = Field(description="True when the job has finished and there are no more lines.")
+
+
+class QueueEntry(BaseModel):
+    run_id: str
+    name: str
+    status: RunStatus
+    backend: str
+    created_at: float
+
+
+class QueueView(BaseModel):
+    backend: str
+    active: list[QueueEntry]
+
+
+def to_dict(model: BaseModel) -> dict[str, Any]:
+    return model.model_dump(mode="json")

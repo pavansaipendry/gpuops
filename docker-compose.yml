@@ -1,0 +1,39 @@
+# Local data plane for gpuops: Postgres for state, an S3-compatible store for checkpoints.
+#   docker compose up -d
+#   export GPUOPS_DATABASE_URL=postgresql://gpuops:gpuops@127.0.0.1:5432/gpuops
+#   export GPUOPS_ARTIFACT_ROOT=s3://gpuops/   AWS_ENDPOINT_URL=http://127.0.0.1:9000
+#   export AWS_ACCESS_KEY_ID=gpuops AWS_SECRET_ACCESS_KEY=gpuops-secret
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: gpuops
+      POSTGRES_PASSWORD: gpuops
+      POSTGRES_DB: gpuops
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gpuops"]
+      interval: 5s
+      retries: 10
+
+  minio:
+    # Any S3-compatible store works; gpuops only uses put_object and get_object.
+    image: quay.io/minio/minio:latest
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: gpuops
+      MINIO_ROOT_PASSWORD: gpuops-secret
+    ports: ["127.0.0.1:9000:9000", "127.0.0.1:9001:9001"]
+    volumes: [miniodata:/data]
+
+  minio-init:
+    image: quay.io/minio/mc:latest
+    depends_on: [minio]
+    entrypoint: >
+      /bin/sh -c "until mc alias set local http://minio:9000 gpuops gpuops-secret; do sleep 1; done;
+      mc mb --ignore-existing local/gpuops"
+
+volumes:
+  pgdata:
+  miniodata:

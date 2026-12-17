@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import os
+import socket
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from gpuops.backends.base import JobSpec, JobState, JobStatus, LogChunk
+from gpuops.config import Settings
+from gpuops.db import Database
+from gpuops.server import App
+
+SECRET = "test-secret"
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@dataclass
+class FakeBackend:
+    """A backend whose jobs do nothing; tests set their state by hand."""
+
+    name: str = "fake"
+    submitted: list[JobSpec] = field(default_factory=list)
+    states: dict[str, JobStatus] = field(default_factory=dict)
+    cancelled: list[str] = field(default_factory=list)
+    log_lines: dict[str, list[str]] = field(default_factory=dict)
+
+    def submit(self, spec: JobSpec) -> str:
+        self.submitted.append(spec)
+        ref = f"fake-{spec.run_id}"
+        self.states[ref] = JobStatus(JobState.RUNNING)
+        return ref
+
+    def status(self, ref: str) -> JobStatus:
+        return self.states[ref]
+
+    def logs(self, ref: str, since: int = 0, limit: int = 200) -> LogChunk:
+        lines = self.log_lines.get(ref, [])[since : since + limit]
+        done = self.states[ref].state in (JobState.SUCCEEDED, JobState.FAILED)
+        return LogChunk(lines=lines, next_since=since + len(lines), finished=done)
+
+    def cancel(self, ref: str) -> None:
+        self.cancelled.append(ref)
+
+    def finish(self, run_id: str, code: int = 0) -> None:
+        state = JobState.SUCCEEDED if code == 0 else JobState.FAILED
+        self.states[f"fake-{run_id}"] = JobStatus(state, exit_code=code)
+
+
+def _db_urls() -> list[str]:
+    urls = ["sqlite"]
+    if os.environ.get("GPUOPS_TEST_POSTGRES_URL"):
+        urls.append("postgres")
+    return urls
+
+
+@pytest.fixture(params=_db_urls())
+def db(request: pytest.FixtureRequest, tmp_path: Path):
+    if request.param == "sqlite":
+        database = Database(f"sqlite:///{tmp_path / 'gpuops.db'}")
+    else:
+        database = Database(os.environ["GPUOPS_TEST_POSTGRES_URL"])
+        for table in ("checkpoints", "metrics", "runs"):
+            database.execute(f"DROP TABLE IF EXISTS {table}")
+    database.migrate()
+    yield database
+    database.close()
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    port = free_port()
+    return Settings(
+        database_url=f"sqlite:///{tmp_path / 'gpuops.db'}",
+        artifact_root=str(tmp_path / "artifacts"),
+        local_job_dir=str(tmp_path / "jobs"),
+        ingest_url=f"http://127.0.0.1:{port}",
+        ingest_port=port,
+        ingest_secret=SECRET,
+        stall_seconds=120.0,
+    )
+
+
+@pytest.fixture
+def fake_backend() -> FakeBackend:
+    return FakeBackend()
+
+
+@pytest.fixture
+def app(settings: Settings, db: Database, fake_backend: FakeBackend) -> App:
+    return App(settings, backend=fake_backend, db=db)

@@ -1,0 +1,46 @@
+# Namespace and least-privilege access for gpuops.
+# gpuops uses its own ServiceAccount and may only manage Jobs and read Pods and their logs,
+# and only in the gpuops-jobs namespace. A caller's token is never forwarded to the cluster.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gpuops-jobs
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gpuops
+  namespace: gpuops-jobs
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gpuops-job-manager
+  namespace: gpuops-jobs
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs/status"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gpuops-job-manager
+  namespace: gpuops-jobs
+subjects:
+  - kind: ServiceAccount
+    name: gpuops
+    namespace: gpuops-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gpuops-job-manager

@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: gpuops
+          POSTGRES_PASSWORD: gpuops
+          POSTGRES_DB: gpuops
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U gpuops" --health-interval 5s --health-retries 10
+    env:
+      GPUOPS_TEST_POSTGRES_URL: postgresql://gpuops:gpuops@127.0.0.1:5432/gpuops
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,postgres,kubernetes,s3]"
+      - run: ruff check src tests
+      - run: ruff format --check src tests
+      - run: pytest -q -m "not torch"
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e ".[dev]"
+      - run: pytest -q -m torch

@@ -1,0 +1,32 @@
+# Kueue quota for gpuops jobs. Install Kueue first, then:
+#   kubectl apply -f deploy/k8s/kueue.yaml
+#   export GPUOPS_K8S_QUEUE=gpuops
+# Check the apiVersion against the Kueue release you install.
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: cpu
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: gpuops
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory"]
+      flavors:
+        - name: cpu
+          resources:
+            - name: cpu
+              nominalQuota: 4
+            - name: memory
+              nominalQuota: 8Gi
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: gpuops
+  namespace: gpuops-jobs
+spec:
+  clusterQueue: gpuops
