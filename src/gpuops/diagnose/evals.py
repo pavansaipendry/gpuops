@@ -104,7 +104,16 @@ def predict_in_batches(
     Returns every prediction once all of `rows` are answered, else None. Run it again for the next batch.
     """
     done = {p["id"]: p for p in read_jsonl(cache)} if cache.exists() else {}
-    todo = [r for r in rows if r["id"] not in done][:batch]
+    # Take the classes in turn, so a run stopped early still has a mix of faults in it.
+    by_class: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        if r["id"] not in done:
+            by_class.setdefault(r["label"]["failure_class"], []).append(r)
+    queues = list(by_class.values())
+    todo = []
+    while queues and len(todo) < batch:
+        todo.extend(q.pop(0) for q in queues[: batch - len(todo)])
+        queues = [q for q in queues if q]
     diagnoser = local_diagnoser(backend, ollama_url) if todo else None
     with cache.open("a") as fh:
         for i, row in enumerate(todo):
@@ -246,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--limit", type=int, default=None, help="an evenly spaced sample of N windows")
     r.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     r.add_argument("--batch", type=int, default=None, help="local backends: answer only N more windows, then stop")
+    r.add_argument(
+        "--saved-only", action="store_true", help="with --batch: score the windows answered so far, run nothing"
+    )
     r.add_argument("--pause", type=float, default=0.0, help="with --batch: seconds to rest between windows")
     r.add_argument("--max-usd", type=float, default=0.25, help="hard cap for anthropic backends (default 0.25)")
     r.add_argument("--effort", default="low", help="anthropic effort level (default low: this is classification)")
@@ -288,6 +300,16 @@ def main(argv: list[str] | None = None) -> int:
             diag = d.model_dump() if d else None
             preds.append({"id": row["id"], "ok": d is not None, "diagnosis": diag, "error": err})
         cost = sum(usage_usd(model, a["usage"]) for a in answers.values() if a.get("usage"))
+    elif args.batch and args.saved_only:
+        cache = results / f"{slug(args.backend)}.{args.split}.{len(rows)}.batches.jsonl"
+        saved = {p["id"]: p for p in read_jsonl(cache)} if cache.exists() else {}
+        rows = [r for r in rows if r["id"] in saved]
+        if not rows:
+            print("no saved answers for this --limit and --split")
+            return 1
+        mix = Counter(r["label"]["failure_class"] for r in rows)
+        print(f"scoring the {len(rows)} saved answers: " + ", ".join(f"{k} {v}" for k, v in sorted(mix.items())))
+        preds = [saved[r["id"]] for r in rows]
     elif args.batch:
         tag = f"{slug(args.backend)}.{args.split}.{len(rows)}"
         got = predict_in_batches(
