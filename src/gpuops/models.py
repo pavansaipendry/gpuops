@@ -63,7 +63,9 @@ class TrainConfig(BaseModel):
     hard_batch_frac: float = Field(default=0.2, gt=0, le=1)
 
 
-DEFAULT_DIAGNOSER_BASE = "meta-llama/Llama-3.2-3B-Instruct"
+# The ungated copy of Meta's Llama 3.2 3B Instruct weights that rounds 1 and 2 trained on; it is already
+# in the gpuops-train volume, and the meta-llama repo needs an approved license on the token.
+DEFAULT_DIAGNOSER_BASE = "unsloth/Llama-3.2-3B-Instruct"
 
 
 class FinetuneConfig(BaseModel):

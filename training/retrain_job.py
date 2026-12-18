@@ -73,17 +73,19 @@ def ensure_base(vol: Path, model: str) -> Path:
 
     token = os.environ.get("HF_TOKEN")
     try:
+        # A gated repo can answer model_info and still refuse the files, so both calls sit in here.
         info = HfApi().model_info(model, token=token, files_metadata=True)
+        files = [f for f in info.siblings if any(fnmatch(f.rfilename, pat) for pat in BASE_PATTERNS)]
+        total = sum(f.size or 0 for f in files)
+        print(f"downloading {model}: {len(files)} files, {total / 1e9:.1f} GB", flush=True)
+        for i, f in enumerate(files, 1):
+            hf_hub_download(model, f.rfilename, local_dir=dest, token=token)
+            print(f"  [{i}/{len(files)}] {f.rfilename}", flush=True)
     except GatedRepoError:
         raise SystemExit(
-            f"Hugging Face says this token can't download {model}: accept its license on huggingface.co first"
+            f"Hugging Face says this token can't download {model}, a gated model. Use the ungated "
+            f"unsloth/Llama-3.2-3B-Instruct (the default), or accept {model}'s license on huggingface.co"
         ) from None
-    files = [f for f in info.siblings if any(fnmatch(f.rfilename, pat) for pat in BASE_PATTERNS)]
-    total = sum(f.size or 0 for f in files)
-    print(f"downloading {model}: {len(files)} files, {total / 1e9:.1f} GB", flush=True)
-    for i, f in enumerate(files, 1):
-        hf_hub_download(model, f.rfilename, local_dir=dest, token=token)
-        print(f"  [{i}/{len(files)}] {f.rfilename}", flush=True)
     marker.write_text(model + "\n")
     return dest
 
@@ -137,18 +139,22 @@ def gpu_count() -> int:
     return torch.cuda.device_count()
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--run-id", required=True)
     p.add_argument("--ingest-url", default=None)
-    p.add_argument("--model", default="meta-llama/Llama-3.2-3B-Instruct")
+    p.add_argument("--model", default="unsloth/Llama-3.2-3B-Instruct")
     p.add_argument("--epochs", type=float, default=2.0)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--rank", type=int, default=16)
     p.add_argument("--no-export", action="store_true")
     p.add_argument("--vol", type=Path, default=Path("/vol"))
     p.add_argument("--work", type=Path, default=Path("/root/work"))
-    args = p.parse_args(argv)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
 
     t0 = time.time()
     n = gpu_count()

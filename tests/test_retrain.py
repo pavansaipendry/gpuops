@@ -271,3 +271,50 @@ def test_retrain_command_helpers():
     assert script.result_line(["GPUOPS_RESULT {broken"]) is None
     args = script.main.__globals__["argparse"].Namespace(epochs=2.0, lr=2e-4, rank=16, no_export=True)
     assert script.finetune_args(args) == {"epochs": 2.0, "lr": 2e-4, "rank": 16, "export_gguf": False}
+
+
+def test_retrain_trains_the_ungated_base_already_in_the_volume():
+    # Rounds 1 and 2 trained on this copy, so it is in the volume; meta-llama's repo is gated.
+    assert FinetuneConfig().base_model == "unsloth/Llama-3.2-3B-Instruct"
+    job = load_script("retrain_job")
+    assert job.parse_args(["--run-id", "r1"]).model == FinetuneConfig().base_model
+
+
+class FakeVolume:
+    def __init__(self, files: set[str]):
+        self.files = files
+
+    def batch_upload(self, force: bool = False):
+        vol = self
+
+        class Batch:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def put_file(self, local: str, remote: str):
+                vol.files.add(remote)
+
+        return Batch()
+
+    def remove_file(self, path: str, recursive: bool = False):
+        if path not in self.files:
+            raise FileNotFoundError(path)
+        self.files.discard(path)
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_volume_rationales_follow_the_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: bool):
+    modal = pytest.importorskip("modal")
+    script = load_script("retrain_via_gpuops")
+    vol = FakeVolume({script.VOLUME_RATIONALES})
+    monkeypatch.setattr(modal.Volume, "from_name", staticmethod(lambda *a, **k: vol))
+    rationales = tmp_path / "rationales.jsonl"
+    if local:
+        rationales.write_text("{}\n")
+    monkeypatch.setitem(script.sync_rationales.__globals__, "RATIONALES", rationales)
+    script.sync_rationales()
+    assert (script.VOLUME_RATIONALES in vol.files) is local
+    script.sync_rationales()  # nothing left to remove is fine
