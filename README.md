@@ -49,6 +49,7 @@ What Phase 3 proves, in `src/gpuops/diagnose/`, `training/` and `tests/test_diag
 | Hand-written rules | 0.372 | 0.216 | 0.531 |
 | Llama 3.2 3B, untuned | 0.828 | 0.732 | 0.375 |
 | Llama 3.2 3B, fine-tuned | 0.977 | 0.914 | 0.743 |
+| Same fine-tune, served by Ollama (8-bit) | 0.981 | 0.926 | 0.742 |
 
 Accuracy is the share of windows given the right failure class. Full tables, the round 1 result that was too easy, and how the hard set differs are in [Training the diagnostician](#training-the-diagnostician).
 
@@ -335,8 +336,12 @@ The model's input gained one section, "Outlier steps", which lists every slow st
 | Llama 3.2 3B, untuned | hard (747) | 0.732 | 0.759 | 0.997 | 0.375 | 0.933 |
 | Fine-tuned, 4 x L4 | test (215) | 0.977 | 0.985 | 1.0 | | |
 | Fine-tuned, 4 x L4 | hard (747) | 0.914 | 0.947 | 1.0 | 0.743 | 0.987 |
+| Fine-tuned, served by Ollama (8-bit GGUF) | test (215) | 0.981 | 0.988 | 1.0 | 0.976 | 0.977 |
+| Fine-tuned, served by Ollama (8-bit GGUF) | hard (747) | 0.926 | 0.955 | 1.0 | 0.742 | 0.987 |
 
 This time the benchmark has room in it. The rules get about a third of the test windows right. The untuned 3B model reading the same outlier lines does much better (0.83), but it is weaker at pinning the step where the fault started and cites numbers that aren't in its input about one answer in ten. Fine-tuning on 1,663 windows takes test accuracy to 0.98, and on the hard set, which differs from training in model shape, noise and fault ranges, it holds at 0.91 with the onset step right three times out of four, against 0.38 for the base model. Run `20261217-174022-4xL4`, trained in 18.7 minutes on 4 x L4.
+
+The served rows run the exported 8-bit GGUF in Ollama through the same `OllamaDiagnoser` that `diagnose_run` uses, so they are what the MCP tool actually gives; quantizing to 8 bits cost nothing measurable. On the hard set, most of the misses listed first are windows from LR-spike runs labelled healthy that the model called LR spikes, and bad-shard windows it called healthy. Every miss is in `training/results/20261217-174022-4xL4.ollama-eval.json`.
 
 The rules now mistake almost every harmless slow step for a stall and every LR spike for a stall or a bad shard. The classes are still separable from the input: every labelled stall, bad shard and LR spike shows in the outlier lines at its onset step, and every template answer cites numbers that are in its input.
 
@@ -357,19 +362,18 @@ GPUOPS_DIAGNOSER=ollama gpuops serve
 
 The 8-bit GGUF takes about 14 seconds per diagnosis on a MacBook Air (p50 13.9 s) and about 2.3 seconds on one L4 GPU. That is fine for an agent looking into a failed run, and too slow to put in front of every metric update, which is why the deterministic detector raises the alarm and the model only explains it. A long local eval also runs a fanless laptop hot, so `evals run --batch 8 --pause 20` answers a few windows at a time and picks up where it stopped.
 
-**Holding the answer to the JSON schema cost 25 points.** The first local check scored 75% on 24 test windows, against 100% for the same fine-tune on Modal. `modal run training/modal_app.py::ollama_check --run-name <run>` runs the GGUF in Ollama on one L4 in several setups on the same windows:
+**Ollama's chat endpoint with a JSON schema cost 25 points.** The first local check scored 75% on 24 test windows, against 100% for the same fine-tune on Modal. `modal run training/modal_app.py::ollama_check --run-name <run>` runs the GGUF in Ollama on one L4 in several setups on the same windows:
 
 | Ollama setup | Accuracy | Macro-F1 | Valid JSON | Grounded |
 |---|---|---|---|---|
-| Modelfile template, date 26 Jul 2024, answer held to the JSON schema | 0.75 | 0.649 | 1.0 | 1.0 |
-| Modelfile template, date 17 Dec 2026, answer held to the JSON schema | 0.75 | 0.649 | 1.0 | 1.0 |
-| Modelfile template, date 26 Jul 2024, free text | 1.0 | 1.0 | 1.0 | 1.0 |
-| The prompt the training tokenizer builds (date 18 Dec 2026), free text | 1.0 | 1.0 | 1.0 | 1.0 |
-| The prompt the training tokenizer builds (date 18 Dec 2026), held to the schema | 1.0 | 1.0 | 1.0 | 1.0 |
+| `/api/chat` with the Modelfile template, held to the JSON schema (date 26 Jul 2024 or 17 Dec 2026) | 0.75 | 0.649 | 1.0 | 1.0 |
+| `/api/chat` with the Modelfile template, free text | 1.0 | 1.0 | 1.0 | 1.0 |
+| `/api/generate` with the same prompt text sent raw, free text or held to the schema, at five dates (`--matrix`) | 1.0 | 1.0 | 1.0 | 1.0 |
+| `/api/generate` with the prompt the training tokenizer builds, free text or held to the schema | 1.0 | 1.0 | 1.0 | 1.0 |
 
-The prompts match the training layout apart from the "Today Date" line that Llama's template stamps in the system turn, and none is cut off (the longest is 1,395 tokens against a 4,096 context). The 6 misses are the same windows every time: 5 LR spikes and bad shards called healthy, and one LR spike called a bad shard. Every free-text setup scores 100%, like the unconstrained eval on Modal, while the schema setups score 75% or 100% depending on the date line. So the model is close to the line on those windows, and with the grammar that holds the answer to the schema, a small change in the prompt tips it toward its most common answer. Matching the training date was the first guess, and it did not fix it. gpuops now asks Ollama for free text and checks the answer with pydantic instead, falling back to the rules if it is not valid JSON; the fine-tune wrote valid JSON on every window of every eval without the grammar. `OllamaDiagnoser(..., schema=True)` turns the grammar back on. `ollama_check --matrix` runs free text and schema across five dates to confirm the split.
+The prompts match the training layout apart from the "Today Date" line that Llama's template stamps in the system turn, and none is cut off (the longest is 1,395 tokens against a 4,096 context). The 6 misses are the same windows every time: 5 LR spikes and bad shards called healthy, and one LR spike called a bad shard. Only one combination fails: the chat endpoint with the schema. The same prompt text sent raw with the same schema scores 100% at every date tried, and so does the chat endpoint without the schema. So the date was not the cause (matching the training date was the first guess, and it changed nothing), and neither is the schema alone; it is something in how Ollama's chat path applies the schema, which this check does not trace further. gpuops now asks the chat endpoint for free text and checks the answer with pydantic, falling back to the rules if it is not valid JSON; the fine-tune wrote valid JSON on every window of every eval without the schema. `OllamaDiagnoser(..., schema=True)` turns the schema back on.
 
-`modal run training/modal_app.py::ollama_eval --run-name <run>` scores the served path end to end: the GGUF in Ollama, free text, through the same `OllamaDiagnoser` that `diagnose_run` uses, on the whole test and hard sets, split across 4 L4 containers (about 16 minutes and $1.10, at most $2.82).
+`modal run training/modal_app.py::ollama_eval --run-name <run>` scores that served path end to end on the whole test and hard sets, split across 4 L4 containers: about 16 minutes and $1.10 of credit (at most $2.82). It scored 0.981 on test and 0.926 on the hard set, at about 2.3 seconds per diagnosis (p95 3.5 s), in line with the eval on Modal.
 
 Or on Modal, scaled to zero when idle: `modal deploy training/modal_app.py` serves the latest exported model with Ollama on a T4 ($0.54 an hour while it runs). It stops 5 minutes after the last request and costs nothing while stopped; the first request after that waits a minute or two while it starts. The endpoint requires a Modal proxy token, so a stranger who finds the URL cannot spend your credit. Create one under Settings > Proxy Auth Tokens in Modal, then in your own shell:
 
@@ -415,7 +419,7 @@ Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifac
 - `tasks/update` accepts and ignores input, because a run never waits for input once it has started.
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
 - Kubernetes logs are read whole and then paged; fine for small jobs, to be replaced by archived logs in object storage.
-- Held to the JSON schema in Ollama, the fine-tune is unstable on a few close windows (see "Holding the answer to the JSON schema cost 25 points"), so gpuops asks for free text and validates it.
+- Through Ollama's chat endpoint with a JSON schema, the fine-tune flips a few windows (see "Ollama's chat endpoint with a JSON schema cost 25 points"), and the cause inside Ollama is not traced. gpuops asks for free text and validates it.
 - The diagnosis data is synthetic: six injected faults on tiny CPU models. Round 2 hides the easy tells, but its noise is still a model of a cluster, not a real one. The next test is real incident logs, such as BigScience's public BLOOM training logs and the notes the team kept on each loss spike and restart.
 
 ## Cost
