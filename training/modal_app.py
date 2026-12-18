@@ -8,6 +8,7 @@ estimate and ask before they spend anything.
     modal run training/modal_app.py::main --gpus 2 --gpu A10    # another shape
     modal run training/modal_app.py::bench                      # scaling benchmark on 1, 2 and 4 GPUs
     modal deploy training/modal_app.py                    # the scale-to-zero Ollama endpoint
+    modal run training/modal_app.py::ollama_check --run-name <run>   # the GGUF in Ollama vs the trained prompt
 
 One-time setup, in your own terminal (never paste a token into a chat):
 
@@ -109,6 +110,19 @@ serve_image = (
     .apt_install("curl", "ca-certificates", "zstd")
     .run_commands("curl -fsSL https://ollama.com/install.sh | sh")
     .env({"OLLAMA_HOST": "0.0.0.0:11434", "OLLAMA_KEEP_ALIVE": "-1"})
+    .add_local_file(REPO / "deploy" / "ollama" / "Modelfile", "/root/Modelfile")
+)
+
+# Ollama plus the tokenizer from the training stack, to compare the GGUF in Ollama with the
+# prompt the model was trained on (see `ollama_check`).
+check_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("curl", "ca-certificates", "zstd")
+    .run_commands("curl -fsSL https://ollama.com/install.sh | sh")
+    .uv_pip_install("transformers==5.27.1", "jinja2", "pydantic>=2.7", "httpx>=0.27")
+    .env({"OLLAMA_HOST": "127.0.0.1:11434", "PYTHONPATH": str(REMOTE_REPO / "src")})
+    .add_local_dir(REPO / "src", str(REMOTE_REPO / "src"), ignore=["**/__pycache__"])
+    .add_local_file(REPO / "data" / "diagnosis" / "windows.jsonl.gz", str(REMOTE_REPO / "data" / "windows.jsonl.gz"))
     .add_local_file(REPO / "deploy" / "ollama" / "Modelfile", "/root/Modelfile")
 )
 
@@ -362,6 +376,130 @@ def serve() -> None:
     subprocess.run(["ollama", "create", "gpuops-diagnose", "-f", "/tmp/Modelfile"], check=True)
 
 
+OLLAMA_CHECK_VARIANTS = {
+    "chat+schema": "the Modelfile's template, the answer held to the JSON schema (what gpuops serve does)",
+    "chat": "the Modelfile's template, free text",
+    "trained-prompt": "the exact prompt text the training tokenizer builds, free text",
+    "trained-prompt+schema": "the exact prompt text the training tokenizer builds, held to the schema",
+}
+
+
+def _ollama_template_text(system: str, user: str) -> str:
+    """What deploy/ollama/Modelfile's TEMPLATE renders for one system + user turn (llama.cpp adds BOS)."""
+    head = "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n"
+    return (
+        f"<|start_header_id|>system<|end_header_id|>\n\n{head}{system}<|eot_id|>"
+        f"<|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|>"
+        "<|start_header_id|>assistant<|end_header_id|>\n\n"
+    )
+
+
+@app.function(image=check_image, gpu="L4:1", cpu=4, memory=16384, volumes={VOL: volume}, timeout=30 * 60)
+def ollama_check_run(run_name: str, ids: list[str]) -> dict:
+    """Run the exported GGUF in Ollama four ways on the given test windows, to find why it scores lower."""
+    import urllib.request
+
+    import httpx
+    from transformers import AutoTokenizer
+
+    from gpuops.diagnose import evals
+    from gpuops.diagnose.dataset import read_jsonl
+    from gpuops.diagnose.schema import Diagnosis, DiagnosisInput, diagnosis_json_schema
+    from gpuops.diagnose.window import SYSTEM_PROMPT, render
+
+    run = VOL / "runs" / run_name
+    gguf = run / "gpuops-diagnose-q8_0.gguf"
+    if not gguf.exists():
+        raise RuntimeError(f"no GGUF at runs/{run_name}; run the export first")
+    subprocess.Popen(["ollama", "serve"])
+    for _ in range(120):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:11434/api/version", timeout=2)
+            break
+        except OSError:
+            time.sleep(1)
+    lines = [
+        f"FROM {gguf}" if ln.startswith("FROM ") else ln for ln in Path("/root/Modelfile").read_text().splitlines()
+    ]
+    Path("/tmp/Modelfile").write_text("\n".join(lines) + "\n")
+    _sh(["ollama", "create", "gd", "-f", "/tmp/Modelfile"], cwd=Path("/tmp"))
+
+    tok = AutoTokenizer.from_pretrained(str(run / "merged"))
+    wanted = set(ids)
+    rows = [r for r in read_jsonl(REMOTE_REPO / "data" / "windows.jsonl.gz") if r["id"] in wanted]
+    rows.sort(key=lambda r: ids.index(r["id"]))
+
+    # How the two prompt texts differ, and how long the prompts are against num_ctx.
+    sample_user = render(DiagnosisInput.model_validate(rows[0]["input"]))
+    msgs = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": sample_user}]
+    trained = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
+    ours = tok.bos_token + _ollama_template_text(SYSTEM_PROMPT, sample_user)
+    at = next((i for i, (a, b) in enumerate(zip(trained, ours, strict=False)) if a != b), min(len(trained), len(ours)))
+    diff = {
+        "identical": trained == ours,
+        "first_difference_at_char": at,
+        "trained_prompt_there": trained[max(0, at - 60) : at + 80],
+        "ollama_prompt_there": ours[max(0, at - 60) : at + 80],
+    }
+    prompt_tokens = []
+    for r in rows:
+        m = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": render(DiagnosisInput.model_validate(r["input"]))},
+        ]
+        text = tok.apply_chat_template(m, add_generation_prompt=True, tokenize=False)
+        prompt_tokens.append(len(tok(text, add_special_tokens=False)["input_ids"]))
+
+    print("prompt diff:", json.dumps(diff), "| longest prompt:", max(prompt_tokens), "tokens", flush=True)
+    http = httpx.Client(base_url="http://127.0.0.1:11434", timeout=300)
+    opts = {"temperature": 0, "num_ctx": 4096, "num_predict": 512}
+    out: dict[str, dict] = {}
+    for variant in OLLAMA_CHECK_VARIANTS:
+        preds, seen_tokens = [], []
+        for r in rows:
+            user = render(DiagnosisInput.model_validate(r["input"]))
+            m = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
+            body: dict = {"model": "gd", "stream": False, "options": opts}
+            if variant.endswith("+schema"):
+                body["format"] = diagnosis_json_schema()
+            t0 = time.perf_counter()
+            if variant.startswith("chat"):
+                resp = http.post("/api/chat", json={**body, "messages": m}).json()
+                text = resp.get("message", {}).get("content", "")
+            else:
+                prompt = tok.apply_chat_template(m, add_generation_prompt=True, tokenize=False)
+                prompt = prompt.removeprefix(tok.bos_token)  # llama.cpp adds BOS itself
+                resp = http.post("/api/generate", json={**body, "prompt": prompt, "raw": True}).json()
+                text = resp.get("response", "")
+            pred: dict = {"id": r["id"], "latency_ms": round((time.perf_counter() - t0) * 1000, 1)}
+            try:
+                pred |= {"ok": True, "diagnosis": Diagnosis.model_validate_json(text).model_dump()}
+            except ValueError as exc:
+                pred |= {"ok": False, "error": str(exc)[:200], "text": text[:300]}
+            seen_tokens.append(resp.get("prompt_eval_count") or 0)
+            preds.append(pred)
+        s = evals.score(rows, preds)
+        wrong = []
+        for p, r in zip(preds, rows, strict=True):
+            said = (p.get("diagnosis") or {}).get("failure_class", "no valid answer")
+            if said != r["label"]["failure_class"]:
+                wrong.append(f"{p['id']}: truth {r['label']['failure_class']}, said {said}")
+        out[variant] = {
+            "score": {k: v for k, v in s.items() if k != "per_class"},
+            "wrong": wrong,
+            "max_prompt_tokens_ollama_read": max(seen_tokens),
+        }
+        print(variant, out[variant]["score"], flush=True)
+    return {
+        "run": run_name,
+        "windows": len(rows),
+        "prompt_diff": diff,
+        "max_prompt_tokens": max(prompt_tokens),
+        "num_ctx": opts["num_ctx"],
+        "variants": out,
+    }
+
+
 # -- local side: estimates, confirmation, and the commands you run --------------------------
 
 
@@ -524,4 +662,60 @@ def evaluate(run_name: str, gpus: int = 4, gpu: str = "L4", timeout_min: int = 6
             f"| {who} | {split} | {s['accuracy']} | {s['macro_f1']} | {s['valid']} | {s['onset']} | {s['grounded']} |"
         )
     print("\n" + "\n".join(lines))
+    print(f"\nsaved {path.relative_to(REPO)}")
+
+
+@app.local_entrypoint()
+def ollama_check(run_name: str, yes: bool = False):
+    """Why does the GGUF in Ollama score lower than the same model on Modal? Four prompt setups, one L4."""
+    sys.path.insert(0, str(REPO / "src"))
+    from gpuops.diagnose.evals import test_rows
+
+    saved = REPO / "data" / "diagnosis" / "evals" / "ollama_gpuops-diagnose.test.40.batches.jsonl"
+    if saved.exists():
+        ids = [json.loads(line)["id"] for line in saved.read_text().splitlines() if line.strip()]
+        where = f"the {len(ids)} windows your laptop answered"
+    else:
+        ids = [r["id"] for r in test_rows(REPO / "data" / "diagnosis", "test", 40)]
+        where = "an even sample of 40 test windows"
+    rate = _rate_per_s("L4", 1, 4, 16)
+    expected_min = 6 + len(ids) * len(OLLAMA_CHECK_VARIANTS) * 6 / 60
+    print(f"\nollama check for {run_name}: the GGUF in Ollama on 1 x L4, {len(OLLAMA_CHECK_VARIANTS)} setups x {where}")
+    for name, what in OLLAMA_CHECK_VARIANTS.items():
+        print(f"  {name}: {what}")
+    print(f"rough estimate: {expected_min:.0f} minutes, about ${rate * expected_min * 60:.2f}")
+    print(f"most it can cost: ${rate * 30 * 60:.2f} (hard timeout of 30 minutes)")
+    if not _confirm(yes, f"training/modal_app.py::ollama_check --run-name {run_name}"):
+        return
+    print(f"logs: `modal app logs {app.app_id} -f`", flush=True)
+    result = ollama_check_run.remote(run_name, ids)
+    results = REPO / "training" / "results"
+    results.mkdir(exist_ok=True)
+    path = results / f"{run_name}.ollama-check.json"
+    path.write_text(json.dumps(result, indent=2) + "\n")
+    d = result["prompt_diff"]
+    print(
+        "\nprompt text: "
+        + (
+            "identical to training"
+            if d["identical"]
+            else f"differs from training at char {d['first_difference_at_char']}"
+        )
+    )
+    if not d["identical"]:
+        print(f"  training: {d['trained_prompt_there']!r}\n  ollama:   {d['ollama_prompt_there']!r}")
+    print(f"longest prompt: {result['max_prompt_tokens']} tokens (num_ctx {result['num_ctx']})")
+    print("\n| Setup | Accuracy | Macro-F1 | Valid JSON | Onset | Grounded | Prompt tokens Ollama read |")
+    print("|---|---|---|---|---|---|---|")
+    for name, v in result["variants"].items():
+        s = v["score"]
+        cells = [
+            s["accuracy"],
+            s["macro_f1"],
+            s["valid"],
+            s["onset"],
+            s["grounded"],
+            v["max_prompt_tokens_ollama_read"],
+        ]
+        print(f"| {name} | " + " | ".join(str(c) for c in cells) + " |")
     print(f"\nsaved {path.relative_to(REPO)}")
