@@ -1,10 +1,11 @@
 """The fine-tuned diagnostician, served by Ollama.
 
 The model answers in free text and pydantic checks the answer against the
-Diagnosis model. Ollama's JSON-schema `format` is off by default: with it on,
-the fine-tune called 6 of 24 test windows wrong that it gets right without it
-(training/modal_app.py::ollama_check), and the fine-tune writes valid JSON on
-its own. Anything that goes wrong raises DiagnoserError so the caller can fall back.
+Diagnosis model. Ollama's JSON-schema `format` is off by default: with it on
+at /api/chat, the fine-tune called 6 of 24 test windows wrong that it gets right
+without it, or with the same schema at /api/generate
+(training/modal_app.py::ollama_check). The fine-tune writes valid JSON on its own.
+Anything that goes wrong raises DiagnoserError so the caller can fall back.
 """
 
 from __future__ import annotations
