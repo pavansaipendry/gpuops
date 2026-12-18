@@ -62,6 +62,9 @@ def main(argv: list[str] | None = None) -> int:
         Database(settings.database_url).migrate()
         print("database ready", file=sys.stderr)
     elif args.command == "serve":
+        from .telemetry import setup
+
+        setup()
         if args.transport == "stdio":
             _serve_stdio(settings)
         else:
