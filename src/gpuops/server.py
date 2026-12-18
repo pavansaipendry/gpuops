@@ -33,6 +33,7 @@ from .models import (
     CostEstimate,
     DetectionReport,
     FaultSpec,
+    FinetuneConfig,
     MetricsQuery,
     Run,
     RunList,
@@ -61,6 +62,9 @@ gpuops runs and operates ML training jobs. Typical loop:
 Runs on a paid resource class cost money. Call estimate_cost first. A launch whose worst-case
 cost is above the approval threshold asks the user before it starts, and every launch must fit
 the caller's budget (get_budget). Each run is stopped at a time cap so it cannot overspend.
+retrain_diagnoser fine-tunes the model behind diagnose_run on a cloud GPU backend (Modal). It goes
+through the same estimate, approval, budget and time cap as any other launch; pass the same
+`finetune` settings to estimate_cost to see the price first.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
@@ -71,6 +75,8 @@ CKPT_HELP = "Resume from this checkpoint. Default: the newest one saved before t
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 
 
+FINETUNE_HELP = "Retrain settings (epochs, lr, LoRA rank, base model). Defaults match the shipped model."
+RETRAIN_CLASS_HELP = "GPU class from the price book, e.g. 'modal-l4x4' (4x L4, fastest) or 'modal-l4'."
 CLASS_HELP = "Machine type from the price book, e.g. 'cpu' (free) or a GPU class. See cluster://resource-classes."
 
 
@@ -247,10 +253,26 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
             return SpendApproval(approve=True)
         return ask(ctx, f"Roll back run {run_id} from step {step}", est)
 
+    async def approve_retrain(
+        ctx: Context[Any, Any],
+        name: str,
+        finetune: FinetuneConfig | None = None,
+        resource_class: str = "modal-l4x4",
+    ) -> SpendApproval | Elicit[SpendApproval]:
+        try:
+            est = await _call(service.estimate, None, resource_class, principal(), 0, finetune or FinetuneConfig())
+        except ToolError:
+            return SpendApproval(approve=True)
+        return ask(ctx, f"Retrain the diagnoser as '{name}'", est)
+
     async def approved_amount(
-        approval: SpendApproval, config: TrainConfig | None, rc: str, step: int = 0
+        approval: SpendApproval,
+        config: TrainConfig | None,
+        rc: str,
+        step: int = 0,
+        finetune: FinetuneConfig | None = None,
     ) -> float | None:
-        est = await _call(service.estimate, config, rc, principal(), step)
+        est = await _call(service.estimate, config, rc, principal(), step, finetune)
         if est.needs_approval and principal().has(SPEND) and est.within_budget is not False:
             answer = (
                 "cannot_ask" if isinstance(approval, _CannotAsk) else ("approved" if approval.approve else "declined")
@@ -295,6 +317,29 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         RUNS_STARTED.add(1, {"kind": "launch", "resource_class": run.resource_class})
         return run
 
+    @mcp.tool(annotations=WRITES)
+    async def retrain_diagnoser(
+        name: Annotated[str, Field(description="A short human label for the run.", max_length=80)],
+        approval: Annotated[SpendApproval, Resolve(approve_retrain)],
+        finetune: Annotated[FinetuneConfig | None, Field(description=FINETUNE_HELP)] = None,
+        resource_class: Annotated[str, Field(description=RETRAIN_CLASS_HELP)] = "modal-l4x4",
+    ) -> Run:
+        """Fine-tune the model behind diagnose_run on a cloud GPU, then evaluate it and export it for
+        Ollama. Costs money: call estimate_cost with the same `finetune` first. The run reports its
+        training metrics like any other run and is stopped at its time cap."""
+        finetune = finetune or FinetuneConfig()
+        approved = await approved_amount(approval, None, resource_class, 0, finetune)
+        run = await _call(
+            service.launch_finetune,
+            name,
+            finetune,
+            caller=principal(),
+            resource_class=resource_class,
+            approved_usd=approved,
+        )
+        RUNS_STARTED.add(1, {"kind": "retrain", "resource_class": run.resource_class})
+        return run
+
     @mcp.tool(annotations=READ_ONLY)
     async def get_run(run_id: str) -> Run:
         """Current status of one run, refreshed from the backend, with its latest step and loss."""
@@ -317,10 +362,13 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
     async def estimate_cost(
         config: Annotated[TrainConfig | None, Field(description="Hyperparameters, as for launch_run.")] = None,
         resource_class: Annotated[str, Field(description=CLASS_HELP)] = "cpu",
+        finetune: Annotated[
+            FinetuneConfig | None, Field(description="Price a retrain_diagnoser run with these settings instead.")
+        ] = None,
     ) -> CostEstimate:
         """Expected run time and cost, the worst case at the run's time cap, and whether it fits your
         budget and will need the user's approval."""
-        return await _call(service.estimate, config, resource_class, principal())
+        return await _call(service.estimate, config, resource_class, principal(), 0, finetune)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_budget() -> Budget:

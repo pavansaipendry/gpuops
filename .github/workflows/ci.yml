@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev,postgres,kubernetes,s3]"
+      - run: pip install -e ".[dev,postgres,kubernetes,s3,modal]"
       - run: ruff check src tests training
       - run: ruff format --check src tests training
       - run: pytest -q -m "not torch"

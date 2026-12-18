@@ -44,6 +44,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from gpuops.diagnose.chat_date import PROMPT_DATE, pin_chat_date  # noqa: E402
+
 DEFAULT_MODEL = "meta-llama/Llama-3.2-3B-Instruct"
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 BENCH_SKIP = 5  # steps left out of the bench timing (CUDA warmup, allocator growth)
@@ -79,6 +82,60 @@ def load_split(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
     return rows
 
 
+# Trainer log keys -> the metric names gpuops' anomaly checks read.
+INGEST_KEYS = {"loss": "loss", "grad_norm": "grad_norm", "learning_rate": "lr", "eval_loss": "eval_loss"}
+
+
+def ingest_metrics(logs: dict[str, Any], dt: float | None, tokens_per_step: float) -> dict[str, float]:
+    """One trainer log line as gpuops metrics. Non-numbers are dropped; NaN is kept, it is the signal."""
+    out = {name: float(logs[key]) for key, name in INGEST_KEYS.items() if isinstance(logs.get(key), (int, float))}
+    if dt and "loss" in out:
+        out["step_time"] = dt
+        if tokens_per_step:
+            out["tokens_per_sec"] = tokens_per_step / dt
+    return out
+
+
+def ingest_reporter(rank: int) -> Any:
+    """When gpuops launched this run, a callback that sends the trainer's logs to its ingest API.
+
+    Only rank 0 reports. The run id, URL and token come from the environment (GPUOPS_RUN_ID,
+    GPUOPS_INGEST_URL, GPUOPS_INGEST_TOKEN), so a plain `torchrun training/sft.py` reports nothing.
+    """
+    run_id, url = os.environ.get("GPUOPS_RUN_ID"), os.environ.get("GPUOPS_INGEST_URL")
+    if rank != 0 or not run_id or not url:
+        return None
+    from transformers import TrainerCallback
+
+    from gpuops.job.client import IngestClient
+
+    class Reporter(TrainerCallback):
+        def __init__(self) -> None:
+            self.client = IngestClient(url, run_id, os.environ.get("GPUOPS_INGEST_TOKEN", ""))
+            self.tokens_per_step = 0.0
+            self.last: tuple[int, float] | None = None
+
+        def on_train_begin(self, *_: Any, **__: Any) -> None:
+            self.last = (0, time.perf_counter())
+
+        def on_log(self, _args: Any, state: Any, _control: Any, logs: dict[str, Any] | None = None, **__: Any) -> None:
+            now, step = time.perf_counter(), int(state.global_step)
+            dt = None
+            if self.last is not None and step > self.last[0]:
+                dt = (now - self.last[1]) / (step - self.last[0])
+            if "loss" in (logs or {}):
+                self.last = (step, now)
+            metrics = ingest_metrics(logs or {}, dt, self.tokens_per_step)
+            if metrics:
+                self.client.metric(step, metrics)
+                self.client.flush()
+
+        def on_train_end(self, *_: Any, **__: Any) -> None:
+            self.client.flush()
+
+    return Reporter()
+
+
 def train(args: argparse.Namespace) -> None:
     import torch
     from datasets import Dataset
@@ -94,6 +151,10 @@ def train(args: argparse.Namespace) -> None:
     eval_ds = Dataset.from_list(load_split(args.data / "val.jsonl", 8 if args.smoke else None))
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, token=token)
+    # One fixed "Today Date" in every prompt, the same one the Ollama Modelfile uses. The adapter and
+    # the merged model save this template, so evaluation and export see the same prompt.
+    if pin_chat_date(tokenizer, args.prompt_date) and rank == 0:
+        print(f"chat template pinned to Today Date: {args.prompt_date}", flush=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -173,6 +234,10 @@ def train(args: argparse.Namespace) -> None:
             self.marks.append(time.perf_counter())
 
     clock = StepClock()
+    callbacks: list[Any] = [clock]
+    reporter = ingest_reporter(rank)
+    if reporter is not None:
+        callbacks.append(reporter)
     trainer = SFTTrainer(
         model=model,
         args=config,
@@ -180,11 +245,13 @@ def train(args: argparse.Namespace) -> None:
         eval_dataset=eval_ds,
         processing_class=tokenizer,
         peft_config=peft_config,
-        callbacks=[clock],
+        callbacks=callbacks,
     )
     # Tokens the trainer actually sees (after the chat template), for tokens/sec.
     lengths = [len(x) for x in trainer.train_dataset["input_ids"]]
     tokens_per_epoch = sum(lengths)
+    if reporter is not None:
+        reporter.tokens_per_step = args.global_batch * tokens_per_epoch / max(len(lengths), 1)
     if rank == 0:
         print(
             f"world size {world}, per-GPU batch {args.batch_size}, accumulation {grad_accum}, "
@@ -278,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--global-batch", type=int, default=16, help="examples per optimizer step, across all GPUs")
     p.add_argument("--max-length", type=int, default=2048)
     p.add_argument("--seed", type=int, default=13)
+    p.add_argument("--prompt-date", default=PROMPT_DATE, help="the Today Date every prompt carries")
     p.add_argument("--smoke", action="store_true", help="a few CPU steps to test the code path")
     p.add_argument("--bench", type=int, default=None, metavar="STEPS", help="time this many steps, save nothing")
     args = p.parse_args(argv)

@@ -16,6 +16,7 @@ from .db import Database
 from .models import (
     Checkpoint,
     FaultSpec,
+    FinetuneConfig,
     MetricPoint,
     Run,
     RunStatus,
@@ -64,14 +65,15 @@ class RunStore:
         max_usd: float = 0.0,
         max_seconds: float | None = None,
         approved_usd: float | None = None,
+        finetune: FinetuneConfig | None = None,
         run_id: str | None = None,
     ) -> Run:
         run_id = run_id or new_id("run")
         now = time.time()
         self.db.execute(
             "INSERT INTO runs (id, name, status, backend, config, fault, parent_run_id, resume_checkpoint_id,"
-            " created_at, owner, team, resource_class, estimate_usd, max_usd, max_seconds, approved_usd)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " created_at, owner, team, resource_class, estimate_usd, max_usd, max_seconds, approved_usd, finetune)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 name,
@@ -89,6 +91,7 @@ class RunStore:
                 max_usd,
                 max_seconds,
                 approved_usd,
+                finetune.model_dump_json() if finetune else None,
             ),
         )
         return self.get_run(run_id)
@@ -122,6 +125,7 @@ class RunStore:
             max_usd=row["max_usd"],
             max_seconds=row["max_seconds"],
             approved_usd=row["approved_usd"],
+            finetune=FinetuneConfig.model_validate_json(row["finetune"]) if row.get("finetune") else None,
         )
 
     def get_run(self, run_id: str) -> Run:

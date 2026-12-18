@@ -7,7 +7,7 @@ estimate and ask before they spend anything.
     modal run training/modal_app.py::main                       # train on 4 x L4 (DDP), score, export GGUF
     modal run training/modal_app.py::main --gpus 2 --gpu A10    # another shape
     modal run training/modal_app.py::bench                      # scaling benchmark on 1, 2 and 4 GPUs
-    modal deploy training/modal_app.py                    # the scale-to-zero Ollama endpoint
+    modal deploy training/modal_app.py                    # the scale-to-zero Ollama endpoint, and run_job
     modal run training/modal_app.py::ollama_check --run-name <run>   # the GGUF in Ollama vs the trained prompt
 
 One-time setup, in your own terminal (never paste a token into a chat):
@@ -71,29 +71,50 @@ volume = modal.Volume.from_name("gpuops-train", create_if_missing=True)
 VOL = Path("/vol")
 REMOTE_REPO = Path("/root/gpuops")
 
-train_image = (
+TRAIN_PACKAGES = (
+    "torch==2.16.0",
+    "transformers==5.27.1",
+    "trl==1.20.0",
+    "peft==0.22.0",
+    "datasets==5.2.0",
+    "accelerate==1.16.0",
+    "bitsandbytes>=0.45",
+    "huggingface_hub>=0.30",
+    "pydantic>=2.7",
+    "httpx>=0.27",
+)
+TRAIN_ENV = {"PYTHONPATH": str(REMOTE_REPO / "src"), "TOKENIZERS_PARALLELISM": "false"}
+
+
+def _with_repo(image: modal.Image) -> modal.Image:
+    """The repo's code and training data, added last so a code change never rebuilds the packages."""
+    return (
+        image.add_local_dir(REPO / "src", str(REMOTE_REPO / "src"), ignore=["**/__pycache__"])
+        .add_local_dir(REPO / "training", str(REMOTE_REPO / "training"), ignore=["out", "results", "**/__pycache__"])
+        .add_local_dir(
+            REPO / "data" / "diagnosis",
+            str(REMOTE_REPO / "data" / "diagnosis"),
+            ignore=["runs.jsonl.gz", "**/runs.jsonl.gz", "sft", "teacher", "evals"],
+        )
+    )
+
+
+train_image = _with_repo(
+    modal.Image.debian_slim(python_version="3.12").apt_install("git").uv_pip_install(*TRAIN_PACKAGES).env(TRAIN_ENV)
+)
+
+# What gpuops' Modal backend runs its jobs in (`run_job` below): the training stack, plus
+# llama.cpp's GGUF converter in a virtualenv of its own so its pins never touch the trainer's.
+jobs_image = _with_repo(
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
-    .uv_pip_install(
-        "torch==2.16.0",
-        "transformers==5.27.1",
-        "trl==1.20.0",
-        "peft==0.22.0",
-        "datasets==5.2.0",
-        "accelerate==1.16.0",
-        "bitsandbytes>=0.45",
-        "huggingface_hub>=0.30",
-        "pydantic>=2.7",
-        "httpx>=0.27",
+    .uv_pip_install(*TRAIN_PACKAGES)
+    .run_commands(
+        "git clone --depth 1 https://github.com/ggml-org/llama.cpp /opt/llama.cpp",
+        "python -m venv /opt/convert",
+        "/opt/convert/bin/pip install -r /opt/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt",
     )
-    .env({"PYTHONPATH": str(REMOTE_REPO / "src"), "TOKENIZERS_PARALLELISM": "false"})
-    .add_local_dir(REPO / "src", str(REMOTE_REPO / "src"), ignore=["**/__pycache__"])
-    .add_local_dir(REPO / "training", str(REMOTE_REPO / "training"), ignore=["out", "results", "**/__pycache__"])
-    .add_local_dir(
-        REPO / "data" / "diagnosis",
-        str(REMOTE_REPO / "data" / "diagnosis"),
-        ignore=["runs.jsonl.gz", "**/runs.jsonl.gz", "sft", "teacher", "evals"],
-    )
+    .env(TRAIN_ENV)
 )
 
 export_image = (
@@ -198,6 +219,47 @@ def fetch_base(model: str = DEFAULT_MODEL) -> str:
     volume.commit()
     print(f"base model saved to the volume in {(time.time() - t0) / 60:.1f} min", flush=True)
     return str(dest)
+
+
+@app.function(
+    image=jobs_image,
+    cpu=1,
+    memory=1024,
+    volumes={VOL: volume},
+    secrets=[modal.Secret.from_name("huggingface")],
+    timeout=60 * 60,
+)
+def run_job(
+    run_id: str,
+    argv: list[str],
+    env: dict[str, str],
+    deadline_s: float,
+    ingest_queue: str | None = None,
+    log_dict: str = "gpuops-job-logs",
+) -> dict:
+    """One gpuops job, started by gpuops' Modal backend, never by hand.
+
+    gpuops picks the GPU type and count, CPU, memory and the hard timeout per run with
+    `with_options`; the defaults above are only a floor. The command runs in the repo with the
+    volume mounted; its output goes to a Modal Dict that `gpuops` pages through, and its metrics go
+    through a Modal Queue back to the gpuops server that launched it. The command is stopped at
+    `deadline_s`, a minute before Modal's own timeout, so it can save and report first.
+    """
+    from gpuops.backends.modal_runner import run_command
+
+    volume.reload()
+    logs = modal.Dict.from_name(log_dict, create_if_missing=True)
+    queue = modal.Queue.from_name(ingest_queue, create_if_missing=True) if ingest_queue else None
+    return run_command(
+        run_id,
+        argv,
+        env,
+        deadline_s=deadline_s,
+        put_log=logs.put,
+        enqueue=queue.put if queue is not None else None,
+        cwd=REMOTE_REPO,
+        tick=volume.commit,
+    )
 
 
 @app.function(

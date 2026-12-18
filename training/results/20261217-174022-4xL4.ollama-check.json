@@ -1,0 +1,164 @@
+{
+  "run": "20261217-174022-4xL4",
+  "windows": 24,
+  "prompt_diff": {
+    "identical": false,
+    "first_difference_at_char": 112,
+    "trained_prompt_there": "er_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 18 Dec 2026\n\nYou diagnose machine learning training runs. You get one run's confi",
+    "ollama_prompt_there": "er_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 17 Dec 2026\n\nYou diagnose machine learning training runs. You get one run's confi"
+  },
+  "max_prompt_tokens": 1395,
+  "num_ctx": 4096,
+  "variants": {
+    "raw@26 Jul 2024": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2381.0,
+        "latency_ms_p95": 3530.6
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw+schema@26 Jul 2024": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2270.6,
+        "latency_ms_p95": 3397.1
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw@1 Jan 2026": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2360.8,
+        "latency_ms_p95": 3503.9
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw+schema@1 Jan 2026": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2278.6,
+        "latency_ms_p95": 3409.9
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw@17 Dec 2026": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2355.8,
+        "latency_ms_p95": 3514.8
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw+schema@17 Dec 2026": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2286.1,
+        "latency_ms_p95": 3411.3
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw@18 Dec 2026": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2363.2,
+        "latency_ms_p95": 3500.0
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw+schema@18 Dec 2026": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2265.8,
+        "latency_ms_p95": 3411.0
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw@19 Dec 2026": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2369.6,
+        "latency_ms_p95": 3503.8
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    },
+    "raw+schema@19 Dec 2026": {
+      "score": {
+        "n": 24,
+        "valid": 1.0,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "action": 1.0,
+        "onset": 1.0,
+        "grounded": 1.0,
+        "latency_ms_p50": 2268.1,
+        "latency_ms_p95": 3402.4
+      },
+      "wrong": [],
+      "max_prompt_tokens_ollama_read": 1395
+    }
+  }
+}

@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 from .db import Database
-from .models import Budget, CostEstimate, ResourceClass, Run, TrainConfig
+from .models import Budget, CostEstimate, FinetuneConfig, ResourceClass, Run, TrainConfig
 
 # Calibrated on a laptop CPU: the default tiny model (about 108k parameters, 1,024 tokens a
 # step) trains at about 14 ms a step on one thread, which is about 4.7e10 FLOP/s.
@@ -48,6 +48,55 @@ GPU_SMALL = ResourceClass(
     description="One consumer GPU, priced as an example. Set a real price in the price book.",
 )
 
+# -- Modal (Phase 4) ---------------------------------------------------------------------
+# Real prices, in $ per second, from https://modal.com/pricing (December 2026); the same
+# figures as training/modal_app.py. Modal bills GPU, CPU cores and memory separately, so a
+# class's hourly price is the sum for the container shape gpuops asks for.
+MODAL_GPU_PER_S = {
+    "T4": 0.000150,
+    "L4": 0.000206,
+    "A10": 0.000275,
+    "L40S": 0.000553,
+    "A100-40GB": 0.000608,
+    "A100-80GB": 0.000747,
+}
+MODAL_CPU_PER_CORE_S = 0.0000131
+MODAL_MEM_PER_GIB_S = 0.00000222
+
+# Sustained training FLOP/s per GPU, from the scaling bench (QLoRA on Llama 3.2 3B, about
+# 1,240 tokens/s per L4 at 6 FLOP per parameter per token). T4 is scaled from a rough guess.
+L4_FLOPS = 6 * 3.21e9 * 1240
+T4_FLOPS = L4_FLOPS * 500 / 1300
+
+
+def modal_class(
+    name: str, *, cores: int, mem_gib: int, effective_flops: float, gpu: str | None = None, count: int = 0
+) -> ResourceClass:
+    per_s = cores * MODAL_CPU_PER_CORE_S + mem_gib * MODAL_MEM_PER_GIB_S
+    if gpu:
+        per_s += count * MODAL_GPU_PER_S[gpu]
+    shape = f"{count} x {gpu}, " if gpu else ""
+    return ResourceClass(
+        name=name,
+        hourly_usd=round(per_s * 3600, 4),
+        effective_flops=effective_flops,
+        backends=["modal"],
+        cpu=str(cores),
+        memory=f"{mem_gib}Gi",
+        gpus=count,
+        accelerator=f"{gpu}:{count}" if gpu else None,
+        description=f"Modal container: {shape}{cores} CPU cores, {mem_gib} GiB. Modal price, Dec 2026.",
+    )
+
+
+MODAL_CLASSES = [
+    modal_class("modal-cpu", cores=1, mem_gib=1, effective_flops=CPU.effective_flops),
+    modal_class("modal-t4", gpu="T4", count=1, cores=4, mem_gib=16, effective_flops=T4_FLOPS),
+    modal_class("modal-l4", gpu="L4", count=1, cores=4, mem_gib=16, effective_flops=L4_FLOPS),
+    # Four L4s keep 3.7 times one L4's throughput (the README's scaling table).
+    modal_class("modal-l4x4", gpu="L4", count=4, cores=10, mem_gib=64, effective_flops=L4_FLOPS * 3.7),
+]
+
 STARTUP_SECONDS = 30.0
 """Fixed overhead per run: scheduling, image start, data load."""
 
@@ -63,7 +112,7 @@ class BudgetError(ValueError):
 def load_price_book(path: str | None) -> dict[str, ResourceClass]:
     """`{name: ResourceClass}` from a JSON list, or the built-in book when `path` is None."""
     if path is None:
-        return {c.name: c for c in (CPU, GPU_SMALL)}
+        return {c.name: c for c in (CPU, GPU_SMALL, *MODAL_CLASSES)}
     entries = json.loads(Path(path).read_text())
     classes = [ResourceClass.model_validate(e) for e in entries]
     return {c.name: c for c in classes}
@@ -90,6 +139,48 @@ def estimate(
         resource_class=rc.name,
         hourly_usd=rc.hourly_usd,
         params=params,
+        estimated_seconds=round(seconds, 1),
+        estimated_usd=round(seconds * per_second, 4),
+        max_seconds=round(cap, 1),
+        max_usd=max_usd,
+        needs_approval=rc.paid and max_usd > approval_usd,
+    )
+
+
+# -- the diagnostician retrain ------------------------------------------------------------
+
+DIAGNOSER_PARAMS = 3_210_000_000
+"""Llama 3.2 3B Instruct, the default base model."""
+
+DIAGNOSER_TOKENS_PER_EPOCH = 2_780_000
+"""Tokens in one epoch of the round 2 SFT split, measured on run 20261217-174022-4xL4
+(18.7 minutes for two epochs at about 4,960 tokens/s on 4 x L4)."""
+
+FINETUNE_SETUP_SECONDS = 4 * 60
+"""Container start and loading the 4-bit base model on every GPU."""
+FINETUNE_AFTER_SECONDS = 3 * 60
+"""Merging the adapter and scoring the test windows, sharded across the GPUs."""
+FINETUNE_EXPORT_SECONDS = 4 * 60
+"""GGUF conversion, on the same container's CPUs."""
+
+
+def estimate_finetune(cfg: FinetuneConfig, rc: ResourceClass, *, approval_usd: float = 0.0) -> CostEstimate:
+    """Run time of a diagnoser retrain: fixed setup and scoring time, plus training at the
+    class's measured throughput. The cap follows the same rule as every other run."""
+    if rc.gpus < 1:
+        raise ValueError(f"retraining the diagnostician needs a GPU class; {rc.name} has no GPU")
+    tokens = DIAGNOSER_TOKENS_PER_EPOCH * cfg.epochs
+    train_s = 6.0 * DIAGNOSER_PARAMS * tokens / rc.effective_flops
+    seconds = FINETUNE_SETUP_SECONDS + train_s + FINETUNE_AFTER_SECONDS
+    if cfg.export_gguf:
+        seconds += FINETUNE_EXPORT_SECONDS
+    cap = seconds * CAP_FACTOR + CAP_SLACK_SECONDS
+    per_second = rc.hourly_usd / 3600.0
+    max_usd = round(cap * per_second, 4)
+    return CostEstimate(
+        resource_class=rc.name,
+        hourly_usd=rc.hourly_usd,
+        params=DIAGNOSER_PARAMS,
         estimated_seconds=round(seconds, 1),
         estimated_usd=round(seconds * per_second, 4),
         max_seconds=round(cap, 1),

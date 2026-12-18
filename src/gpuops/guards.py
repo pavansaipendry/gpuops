@@ -25,6 +25,7 @@ from .db import Database
 
 TOOL_SCOPES: dict[str, str] = {
     "launch_run": WRITE,
+    "retrain_diagnoser": WRITE,
     "rollback_run": WRITE,
     "cancel_run": WRITE,
     "get_run": READ,
@@ -39,7 +40,7 @@ TOOL_SCOPES: dict[str, str] = {
 """Every tool must be listed: a tool missing here is refused, never silently allowed."""
 
 READ_METHODS = frozenset({"resources/read", "resources/list", "resources/templates/list", "prompts/get"})
-SPEND_TOOLS = frozenset({"launch_run", "rollback_run"})
+SPEND_TOOLS = frozenset({"launch_run", "rollback_run", "retrain_diagnoser"})
 APPROVAL_TTL_SECONDS = 24 * 3600
 
 
