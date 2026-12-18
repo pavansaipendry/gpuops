@@ -80,16 +80,28 @@ def result_line(lines: list[str]) -> dict[str, Any] | None:
     return None
 
 
-def upload_rationales() -> None:
-    """Teacher rationales live only on your machine; the job reads them from the volume if they are there."""
-    if not RATIONALES.exists():
-        return
+VOLUME_RATIONALES = "/data/teacher/rationales.jsonl"
+
+
+def sync_rationales() -> None:
+    """Make the volume's teacher rationales match your checkout, as the fine-tune in modal_app.py does.
+
+    The job reads them from the volume if they are there. Rationales written for older windows must not
+    outlive them, so without a local file the volume copy is removed and the job trains on template text.
+    """
     import modal
 
     vol = modal.Volume.from_name("gpuops-train", create_if_missing=True)
-    with vol.batch_upload(force=True) as batch:
-        batch.put_file(str(RATIONALES), "/data/teacher/rationales.jsonl")
-    print("uploaded your teacher rationales to the gpuops-train volume")
+    if RATIONALES.exists():
+        with vol.batch_upload(force=True) as batch:
+            batch.put_file(str(RATIONALES), VOLUME_RATIONALES)
+        print("uploaded your teacher rationales to the gpuops-train volume")
+        return
+    try:
+        vol.remove_file(VOLUME_RATIONALES)
+        print("removed old teacher rationales from the volume; this run trains on template text")
+    except Exception:  # not there, which is the usual case
+        pass
 
 
 def make_asker(yes: bool):
@@ -163,7 +175,7 @@ async def run(args: argparse.Namespace) -> int:
         if args.estimate_only:
             return 0
         if not args.smoke:
-            upload_rationales()
+            sync_rationales()
         launched = await c.call_tool(tool, launch)
         if launched.is_error:
             print("\n" + launched.content[0].text)
