@@ -284,15 +284,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         preds = []
         for f in files:
-            try:
-                got = list(read_jsonl(f))
-            except (ValueError, UnicodeDecodeError, OSError) as exc:
-                head = f.read_bytes()[:60]
-                print(f"skipped {f}: not JSON lines ({type(exc).__name__}); it starts with {head!r}")
-                continue
-            print(f"read {len(got)} answers from {f}")
-            preds += got
-        preds = [p for p in preds if p["id"] in truth and p["id"] in keep]
+            got, bad = [], 0
+            for line in f.read_text(errors="replace").splitlines():
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    bad += line.strip() != ""
+                    continue
+                if isinstance(rec, dict) and "id" in rec:
+                    got.append(rec)
+            print(f"read {len(got)} answers from {f}" + (f" (skipped {bad} other lines)" if bad else ""))
+            preds += got        preds = [p for p in preds if p["id"] in truth and p["id"] in keep]
         bad = 0
         for p in preds:
             label = truth[p["id"]]["label"]
