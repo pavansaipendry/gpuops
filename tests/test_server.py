@@ -24,6 +24,7 @@ TOOLS = {
     "detect_anomalies",
     "diagnose_run",
     "rollback_run",
+    "retrain_diagnoser",
     "estimate_cost",
     "get_budget",
     "set_budget",
@@ -49,6 +50,7 @@ async def test_tools_are_listed_with_schemas_and_hints(client):
     # The approval is asked of the user, never filled in by the model.
     assert "approval" not in tools["launch_run"].input_schema["properties"]
     assert "approval" not in tools["rollback_run"].input_schema["properties"]
+    assert "approval" not in tools["retrain_diagnoser"].input_schema["properties"]
 
 
 async def test_speaks_the_2026_protocol(client):

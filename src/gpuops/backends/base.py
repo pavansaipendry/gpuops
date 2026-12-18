@@ -32,6 +32,8 @@ class JobSpec:
     """The caller's team, used to pick a per-team queue where the backend has queues."""
     max_seconds: float | None = None
     """The run's time cap. Backends that can enforce it themselves should, as a second guard."""
+    accelerator: str | None = None
+    """Cloud GPU type and count, such as `L4:4`, for backends that rent by type (Modal)."""
 
 
 @dataclass(frozen=True)

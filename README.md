@@ -22,7 +22,7 @@ The end goal: the diagnosis model in step 4 is trained by gpuops itself, through
 | 1. See and recover | Metric ingest, log and metric resources with cursors, `subscriptions/listen`, checkpoints with lineage, fault injector, deterministic detector, `rollback_run` | Done, except multi-pod `gloo` runs and the hung-rank fault |
 | 2. Real infra | Sign-in with OAuth scopes, budget ledger, `estimate_cost`, single-use spend approval via MRTR, time caps, tasks extension, per-team Kueue queues | Done, except a live Kueue check and a load-balanced 2-replica deploy |
 | 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Done. A 3B fine-tune scores 0.98 on test and 0.91 on a harder held-out set, against 0.37 and 0.22 for hand-written rules. Hosted Haiku and Sonnet baselines not run |
-| 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel | Planned |
+| 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel, diagnoser retrained through gpuops' own tools | Built and tested against a stand-in for Modal; the first real retrain is one command away. vLLM serving benchmark not done |
 | 5. Prove it | Agent scenarios, traces and dashboards, numbers in this README | Planned |
 
 The full plan, with the reasoning behind each choice, is in [docs/roadmap.md](docs/roadmap.md).
@@ -392,6 +392,29 @@ python -m gpuops.diagnose.evals report
 ```
 
 The two hosted evals add at most $1.50. With the DeepSeek teacher, all of Phase 3 comes to about $5 of API credit plus about $4 of Modal credit. They run at low effort with structured outputs and no fallback model, so a refusal counts as a miss rather than being answered by another model.
+
+## Phase 4: GPU jobs on Modal
+
+With `GPUOPS_BACKEND=modal`, gpuops starts every run as a Modal function call, on the GPU type and count its resource class names, and everything from Phase 2 still applies: `estimate_cost`, the budget hold, the approval question, the time cap, `cancel_run`.
+
+- **Time limits.** Modal's own timeout is set to the run's time cap, so a run can never be billed past it, even if gpuops is offline. Inside the container the job is stopped a minute earlier, so it can save and report first.
+- **Auto-cancel.** `cancel_run`, the sweeper's time cap and Ctrl-C in the retrain command all cancel the Modal call and stop its containers.
+- **Checkpoints** go to the `gpuops-train` volume at `/vol/gpuops`, which is committed every 30 seconds while the job runs, so a stopped container keeps what it saved.
+- **Metrics and logs come home without opening a port.** The job reports to a small bridge inside its own container, which puts each request on a Modal Queue; gpuops replays them into its ingest API with the job's own token. Logs go to a Modal Dict in pages of 200 lines.
+- **New machine types**: `modal-cpu` (a fraction of a cent for the tiny GPT job), `modal-t4`, `modal-l4` and `modal-l4x4`, priced from modal.com/pricing in December 2026.
+- **`retrain_diagnoser`** fine-tunes the model behind `diagnose_run` as an ordinary gpuops run: QLoRA across every GPU, test-set scores sent as the run's last metrics, a q8_0 GGUF for Ollama, all saved under `runs/<run_id>` on the volume. It never replaces the model the Modal endpoint serves. `estimate_cost` prices it when given the same `finetune` settings.
+- **The prompt date is fixed.** Training, evaluation and the Ollama Modelfile all write "Today Date: 17 Dec 2026" into the system turn, so the prompt no longer changes with the day (`src/gpuops/diagnose/chat_date.py`).
+
+Retrain, from your own terminal (expected about 31 minutes and $2.05 on 4 x L4; it stops at 67 minutes, so it cannot cost more than $4.44):
+
+```bash
+pip install ".[modal]"
+modal deploy training/modal_app.py                  # once, and after changing training code
+python training/retrain_via_gpuops.py --smoke       # optional: the tiny CPU job on Modal, under a cent
+python training/retrain_via_gpuops.py               # prices it, asks you, then follows the run to the end
+```
+
+The script starts `gpuops serve` with the Modal backend and drives it as an MCP client, the way Claude Code would. Settings: `GPUOPS_MODAL_APP` (default `gpuops-train`) and `GPUOPS_MODAL_INGEST` (`queue`, or `direct` when jobs can reach `GPUOPS_INGEST_URL` themselves). `GPUOPS_ARTIFACT_ROOT` has to be under `/vol/` or on S3.
 
 ## Running on Kubernetes (k3d)
 
