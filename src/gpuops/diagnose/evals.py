@@ -294,7 +294,8 @@ def main(argv: list[str] | None = None) -> int:
                 if isinstance(rec, dict) and "id" in rec:
                     got.append(rec)
             print(f"read {len(got)} answers from {f}" + (f" (skipped {bad} other lines)" if bad else ""))
-            preds += got        preds = [p for p in preds if p["id"] in truth and p["id"] in keep]
+            preds += got
+        preds = [p for p in preds if p["id"] in truth and p["id"] in keep]
         bad = 0
         for p in preds:
             label = truth[p["id"]]["label"]
