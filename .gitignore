@@ -21,3 +21,4 @@ data/diagnosis-v1/evals/*.answers.jsonl
 data/diagnosis-v1/evals/*.state.json
 training/out/
 *.gguf
+data/diagnosis/**/evals/*.batches.jsonl

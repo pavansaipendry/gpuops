@@ -64,27 +64,63 @@ def slug(backend: str) -> str:
 # -- predicting ----------------------------------------------------------------------
 
 
-def predict_local(backend: str, rows: list[dict[str, Any]], ollama_url: str) -> list[dict[str, Any]]:
+def local_diagnoser(backend: str, ollama_url: str) -> Any:
     if backend == "rules":
         diagnoser: Any = RuleDiagnoser()
     elif backend.startswith("ollama:"):
         diagnoser = OllamaDiagnoser(backend.removeprefix("ollama:"), ollama_url, headers=modal_proxy_headers())
     else:
         raise ValueError(f"unknown backend {backend}")
+    return diagnoser
+
+
+def predict_one(diagnoser: Any, row: dict[str, Any]) -> dict[str, Any]:
+    inp = DiagnosisInput.model_validate(row["input"])
+    t0 = time.perf_counter()
+    try:
+        d = diagnoser.diagnose(inp)
+        pred: dict[str, Any] = {"id": row["id"], "ok": True, "diagnosis": d.model_dump()}
+    except DiagnoserError as exc:
+        pred = {"id": row["id"], "ok": False, "error": str(exc)}
+    pred["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    return pred
+
+
+def predict_local(backend: str, rows: list[dict[str, Any]], ollama_url: str) -> list[dict[str, Any]]:
+    diagnoser = local_diagnoser(backend, ollama_url)
     preds = []
     for i, row in enumerate(rows, 1):
-        inp = DiagnosisInput.model_validate(row["input"])
-        t0 = time.perf_counter()
-        try:
-            d = diagnoser.diagnose(inp)
-            pred: dict[str, Any] = {"id": row["id"], "ok": True, "diagnosis": d.model_dump()}
-        except DiagnoserError as exc:
-            pred = {"id": row["id"], "ok": False, "error": str(exc)}
-        pred["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-        preds.append(pred)
+        preds.append(predict_one(diagnoser, row))
         if i % 25 == 0:
             print(f"  {i}/{len(rows)}", flush=True)
     return preds
+
+
+def predict_in_batches(
+    backend: str, rows: list[dict[str, Any]], ollama_url: str, cache: Path, batch: int, pause: float
+) -> list[dict[str, Any]] | None:
+    """Answer at most `batch` windows not answered before, saving each answer as it comes.
+
+    Returns every prediction once all of `rows` are answered, else None. Run it again for the next batch.
+    """
+    done = {p["id"]: p for p in read_jsonl(cache)} if cache.exists() else {}
+    todo = [r for r in rows if r["id"] not in done][:batch]
+    diagnoser = local_diagnoser(backend, ollama_url) if todo else None
+    with cache.open("a") as fh:
+        for i, row in enumerate(todo):
+            if i and pause:
+                time.sleep(pause)
+            pred = predict_one(diagnoser, row)
+            fh.write(json.dumps(pred) + "\n")
+            fh.flush()
+            done[row["id"]] = pred
+            n = sum(r["id"] in done for r in rows)
+            print(f"  {n}/{len(rows)} {row['label']['failure_class']}: {pred['latency_ms'] / 1000:.1f} s", flush=True)
+    left = sum(r["id"] not in done for r in rows)
+    if left:
+        print(f"{len(rows) - left} of {len(rows)} windows answered. Run the same command again for the next batch.")
+        return None
+    return [done[r["id"]] for r in rows]
 
 
 def anthropic_item(row: dict[str, Any], model: str, effort: str) -> Item:
@@ -209,6 +245,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--split", default="test")
     r.add_argument("--limit", type=int, default=None, help="an evenly spaced sample of N windows")
     r.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    r.add_argument("--batch", type=int, default=None, help="local backends: answer only N more windows, then stop")
+    r.add_argument("--pause", type=float, default=0.0, help="with --batch: seconds to rest between windows")
     r.add_argument("--max-usd", type=float, default=0.25, help="hard cap for anthropic backends (default 0.25)")
     r.add_argument("--effort", default="low", help="anthropic effort level (default low: this is classification)")
     r.add_argument("--plan", action="store_true", help="anthropic: print the cost estimate and stop")
@@ -250,6 +288,14 @@ def main(argv: list[str] | None = None) -> int:
             diag = d.model_dump() if d else None
             preds.append({"id": row["id"], "ok": d is not None, "diagnosis": diag, "error": err})
         cost = sum(usage_usd(model, a["usage"]) for a in answers.values() if a.get("usage"))
+    elif args.batch:
+        tag = f"{slug(args.backend)}.{args.split}.{len(rows)}"
+        got = predict_in_batches(
+            args.backend, rows, args.ollama_url, results / f"{tag}.batches.jsonl", args.batch, args.pause
+        )
+        if got is None:
+            return 0
+        preds = got
     else:
         preds = predict_local(args.backend, rows, args.ollama_url)
 

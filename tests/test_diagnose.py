@@ -788,3 +788,19 @@ def test_eval_limit_samples_across_the_whole_split():
     rows = test_rows(Path("data/diagnosis"), "test", 40)
     assert len(rows) == 40 and len({r["id"] for r in rows}) == 40
     assert len({r["label"]["failure_class"] for r in rows}) == 7
+
+
+def test_eval_batches_resume_and_score_once_every_window_is_answered(tmp_path):
+    import shutil
+
+    from gpuops.diagnose import evals
+
+    data = tmp_path / "d"
+    shutil.copytree("data/diagnosis", data, ignore=shutil.ignore_patterns("hard", "evals", "runs.jsonl.gz"))
+    args = ["run", "--backend", "rules", "--data", str(data), "--limit", "10", "--batch", "4"]
+    for _ in range(2):
+        evals.main(args)
+        assert not (data / "evals" / "rules.score.json").exists()
+    evals.main(args)
+    assert len((data / "evals" / "rules.test.10.batches.jsonl").read_text().splitlines()) == 10
+    assert json.loads((data / "evals" / "rules.score.json").read_text())["score"]["n"] == 10
