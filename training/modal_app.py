@@ -410,21 +410,11 @@ def _ollama_template_text(system: str, user: str, date: str) -> str:
     )
 
 
-@app.function(image=check_image, gpu="L4:1", cpu=4, memory=16384, volumes={VOL: volume}, timeout=45 * 60)
-def ollama_check_run(run_name: str, ids: list[str], setups: list[str] | None = None) -> dict:
-    """Run the exported GGUF in Ollama in several prompt setups on the given windows, to see why it scores lower."""
+def _start_ollama(run_name: str) -> None:
+    """Start Ollama in this container and create model "gd" from the run's GGUF and the committed Modelfile."""
     import urllib.request
 
-    import httpx
-    from transformers import AutoTokenizer
-
-    from gpuops.diagnose import evals
-    from gpuops.diagnose.dataset import read_jsonl
-    from gpuops.diagnose.schema import Diagnosis, DiagnosisInput, diagnosis_json_schema
-    from gpuops.diagnose.window import SYSTEM_PROMPT, render
-
-    run = VOL / "runs" / run_name
-    gguf = run / "gpuops-diagnose-q8_0.gguf"
+    gguf = VOL / "runs" / run_name / "gpuops-diagnose-q8_0.gguf"
     if not gguf.exists():
         raise RuntimeError(f"no GGUF at runs/{run_name}; run the export first")
     subprocess.Popen(["ollama", "serve"])
@@ -439,6 +429,42 @@ def ollama_check_run(run_name: str, ids: list[str], setups: list[str] | None = N
     ]
     Path("/tmp/Modelfile").write_text("\n".join(lines) + "\n")
     _sh(["ollama", "create", "gd", "-f", "/tmp/Modelfile"], cwd=Path("/tmp"))
+
+
+OLLAMA_EVAL_TIMEOUT_MIN = 40
+
+
+@app.function(
+    image=check_image, gpu="L4:1", cpu=4, memory=16384, volumes={VOL: volume}, timeout=OLLAMA_EVAL_TIMEOUT_MIN * 60
+)
+def ollama_eval_shard(run_name: str, rows: list[dict]) -> list[dict]:
+    """Answer windows with the GGUF in Ollama through OllamaDiagnoser, the class diagnose_run uses."""
+    from gpuops.diagnose import evals
+    from gpuops.diagnose.ollama import OllamaDiagnoser
+
+    _start_ollama(run_name)
+    diagnoser = OllamaDiagnoser("gd", "http://127.0.0.1:11434", timeout=300)
+    preds = []
+    for i, row in enumerate(rows, 1):
+        preds.append(evals.predict_one(diagnoser, row) | {"set": row["set"]})
+        if i % 25 == 0:
+            print(f"  {i}/{len(rows)}", flush=True)
+    return preds
+
+
+@app.function(image=check_image, gpu="L4:1", cpu=4, memory=16384, volumes={VOL: volume}, timeout=45 * 60)
+def ollama_check_run(run_name: str, ids: list[str], setups: list[str] | None = None) -> dict:
+    """Run the exported GGUF in Ollama in several prompt setups on the given windows, to see why it scores lower."""
+    import httpx
+    from transformers import AutoTokenizer
+
+    from gpuops.diagnose import evals
+    from gpuops.diagnose.dataset import read_jsonl
+    from gpuops.diagnose.schema import Diagnosis, DiagnosisInput, diagnosis_json_schema
+    from gpuops.diagnose.window import SYSTEM_PROMPT, render
+
+    run = VOL / "runs" / run_name
+    _start_ollama(run_name)
 
     tok = AutoTokenizer.from_pretrained(str(run / "merged"))
     wanted = set(ids)
@@ -755,4 +781,63 @@ def ollama_check(run_name: str, setups: str = "", matrix: bool = False, yes: boo
             v["max_prompt_tokens_ollama_read"],
         ]
         print(f"| {name} | " + " | ".join(str(c) for c in cells) + " |")
+    print(f"\nsaved {path.relative_to(REPO)}")
+
+
+@app.local_entrypoint()
+def ollama_eval(run_name: str, sets: str = "test,hard", shards: int = 4, yes: bool = False):
+    """The served path end to end: the GGUF in Ollama, free text, through OllamaDiagnoser, on whole eval sets."""
+    sys.path.insert(0, str(REPO / "src"))
+    from gpuops.diagnose import evals
+
+    dirs = {"test": REPO / "data" / "diagnosis", "hard": REPO / "data" / "diagnosis" / "hard"}
+    chosen = [x.strip() for x in sets.split(",") if x.strip()]
+    if unknown := [x for x in chosen if x not in dirs]:
+        raise SystemExit(f"unknown set {', '.join(unknown)}; pick from {', '.join(dirs)}")
+    rows_by_set = {name: evals.test_rows(dirs[name], name) for name in chosen}
+    rows = [r | {"set": name} for name, rs in rows_by_set.items() for r in rs]
+    shards = max(1, min(shards, 8))
+    rate = _rate_per_s("L4", 1, 4, 16)
+    per_shard_min = 4 + len(rows) / shards * 3 / 60
+    print(f"\nollama eval for {run_name}: the GGUF in Ollama, free text, through OllamaDiagnoser")
+    print("  " + ", ".join(f"{name} {len(rs)} windows" for name, rs in rows_by_set.items()))
+    print(f"  {shards} containers with 1 x L4 each, about {per_shard_min:.0f} minutes each")
+    print(f"rough estimate: about ${rate * per_shard_min * 60 * shards:.2f}")
+    print(
+        f"most it can cost: ${rate * OLLAMA_EVAL_TIMEOUT_MIN * 60 * shards:.2f} "
+        f"(hard timeout of {OLLAMA_EVAL_TIMEOUT_MIN} minutes per container)"
+    )
+    flag = (f" --sets {sets}" if sets != "test,hard" else "") + (f" --shards {shards}" if shards != 4 else "")
+    if not _confirm(yes, f"training/modal_app.py::ollama_eval --run-name {run_name}{flag}"):
+        return
+    print(f"logs: `modal app logs {app.app_id} -f`", flush=True)
+    parts = [rows[i::shards] for i in range(shards)]
+    preds = [p for part in ollama_eval_shard.starmap([(run_name, part) for part in parts]) for p in part]
+    by_id = {p["id"]: p for p in preds}
+    result: dict = {"run": run_name, "path": "Ollama, free text, OllamaDiagnoser, 1 x L4", "sets": {}}
+    for name, rs in rows_by_set.items():
+        ps = [by_id[r["id"]] for r in rs]
+        s = evals.score(rs, ps)
+        wrong = []
+        for p, r in zip(ps, rs, strict=True):
+            said = (p.get("diagnosis") or {}).get("failure_class", "no valid answer")
+            if said != r["label"]["failure_class"]:
+                wrong.append(f"{p['id']}: truth {r['label']['failure_class']}, said {said}")
+        result["sets"][name] = {"windows": len(rs), "score": s, "wrong": wrong}
+    results = REPO / "training" / "results"
+    results.mkdir(exist_ok=True)
+    path = results / f"{run_name}.ollama-eval.json"
+    path.write_text(json.dumps(result, indent=2) + "\n")
+    print("\n| Set | Windows | Accuracy | Macro-F1 | Valid JSON | Onset | Grounded | p50 ms | p95 ms |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for name, v in result["sets"].items():
+        s = v["score"]
+        cells = [v["windows"], s["accuracy"], s["macro_f1"], s["valid"], s["onset"], s["grounded"]]
+        cells += [s.get("latency_ms_p50"), s.get("latency_ms_p95")]
+        print(f"| {name} | " + " | ".join(str(c) for c in cells) + " |")
+    for name, v in result["sets"].items():
+        if v["wrong"]:
+            print(f"\n{name}: {len(v['wrong'])} wrong")
+            for w in v["wrong"][:20]:
+                print("  " + w)
     print(f"\nsaved {path.relative_to(REPO)}")
