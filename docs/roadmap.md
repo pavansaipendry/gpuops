@@ -84,10 +84,12 @@ Nothing is rented before this phase, and only once the Phase 2 budget guard exis
 
 ### Phase 5: Prove it (week 8, about $13 of API credit)
 
-- [ ] 40 agent scenarios
-- [ ] OTel traces and a Grafana dashboard
-- [ ] Headline numbers in the README: diagnosis macro-F1, mean time to recovery, scenarios recovered without unapproved spend, p95 tool latency, dollars per diagnosis
-- [ ] Short demo video and architecture write-up
+- [x] 40 agent scenarios (`gpuops.agenteval`), scored from the database; scripted agent run in CI
+- [ ] The same scenarios driven by a model (`--agent chat`), local or hosted under a dollar cap
+- [x] OTel traces and a Grafana dashboard (`deploy/compose`), with the trace carried into the job and back on ingest
+- [x] Two replicas behind a load balancer, with a smoke test through it in CI (moved from Phase 2)
+- [ ] Headline numbers in the README: diagnosis macro-F1, mean time to recovery, scenarios recovered without unapproved spend, p95 tool latency, dollars per diagnosis (all but dollars per diagnosis are in, for the scripted agent)
+- [ ] Short demo video and architecture write-up (after Phase 4 lands)
 
 ## Stretch goals
 

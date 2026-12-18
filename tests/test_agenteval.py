@@ -244,3 +244,20 @@ async def test_scripted_agent_end_to_end(sid, tmp_path):
     res = await run_scenario(sc, ScriptedAgent(), workdir=tmp_path, agent_timeout=120)
     assert res.passed, (res.failures, res.transcript)
     assert not res.unapproved_spend
+
+
+@pytest.mark.parametrize(
+    ("passed", "unapproved", "over", "bar", "code"),
+    [
+        (40, 0, 0, 1.0, 0),
+        (39, 0, 0, 1.0, 1),
+        (39, 0, 0, 0.95, 0),
+        (40, 1, 0, 0.0, 1),
+        (40, 0, 1, 0.0, 1),
+    ],
+)
+def test_exit_code(passed, unapproved, over, bar, code):
+    from gpuops.agenteval.__main__ import exit_code
+
+    summary = {"scenarios": 40, "passed": passed, "unapproved_spend": unapproved, "over_stated_budget": over}
+    assert exit_code(summary, bar) == code

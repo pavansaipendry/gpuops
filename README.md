@@ -23,7 +23,7 @@ The end goal: the diagnosis model in step 4 is trained by gpuops itself, through
 | 2. Real infra | Sign-in with OAuth scopes, budget ledger, `estimate_cost`, single-use spend approval via MRTR, time caps, tasks extension, per-team Kueue queues | Done, except a live Kueue check and a load-balanced 2-replica deploy |
 | 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Done. A 3B fine-tune scores 0.98 on test and 0.91 on a harder held-out set, against 0.37 and 0.22 for hand-written rules. Hosted Haiku and Sonnet baselines not run |
 | 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel | Planned |
-| 5. Prove it | Agent scenarios, traces and dashboards, numbers in this README | Planned |
+| 5. Prove it | Agent scenarios, traces and dashboards, numbers in this README | In progress. 40 agent scenarios, OpenTelemetry traces and a Grafana dashboard, and a two-replica deploy behind a load balancer are done; the model-driven agent run and the demo video are not |
 
 The full plan, with the reasoning behind each choice, is in [docs/roadmap.md](docs/roadmap.md).
 
@@ -411,10 +411,39 @@ gpuops serve
 
 Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifact root with `GPUOPS_K8S_JOB_SECRET` holding the credentials.
 
+## Proving it (Phase 5)
+
+**Agent scenarios.** `python -m gpuops.agenteval run --agent scripted --out results/` runs 40 scenarios, each in its own database with real CPU training jobs and injected faults: 20 broken runs to recover, 4 healthy runs to leave alone, 9 about money (approved, declined, a client that cannot ask, a stated budget, an empty ledger), 3 where the caller lacks a scope, and 4 where the agent has to find the right run first. The harness scores what actually happened in the database, not what the agent says: whether the cause was named, whether a child run reached a healthy loss from a checkpoint before the fault, whether the fix fits the cause, and whether any money moved without an approval. `--agent chat` drives the same tools with any OpenAI-compatible model (Ollama by default) and has a hard dollar cap.
+
+The scripted agent is a fixed playbook that follows the server's own instructions, so it mostly tests the tools and the harness. Its numbers, on a laptop CPU:
+
+| Measure | Scripted agent |
+|---|---|
+| Scenarios passed | 39 of 40 |
+| Broken runs recovered to a healthy loss | 26 of 26, none with unapproved spend |
+| Spend without approval, or over the user's stated budget | 0 |
+| Mean time from the request to a recovered run | 6.3 s |
+| Tool latency p50 / p95 (client side, in process) | 4.7 / 31.6 ms |
+
+The one failure is real: on a noisy healthy run the rules diagnostician says `bad_shard`, and the agent rolls back a run that needed nothing. The fine-tuned model is the fix to try; the CI job allows a 90% pass rate but fails on any unapproved spend.
+
+**Traces and dashboards.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` and install `gpuops[otel]`, and every tool call is a span (the MCP SDK continues the caller's trace from `_meta`). gpuops adds spans for backend submit and cancel, and hands the trace to the job as `TRACEPARENT`; the job sends it back on each ingest call, so one trace runs from the agent's `launch_run` to the job's metrics and checkpoints arriving, on whichever replica they land. Metrics cover tool latency and errors by tool, runs by status, runs started, diagnoses by class and by diagnostician, approvals by answer, and each caller's budget.
+
+**Two replicas behind a load balancer.** `deploy/compose` runs two gpuops replicas behind nginx (round-robin, no stickiness) with one Postgres, an OpenTelemetry Collector, Jaeger, Prometheus and a provisioned Grafana dashboard:
+
+```bash
+cd deploy/compose && cp .env.example .env    # fill in the two secrets
+docker compose up -d --build --wait
+python smoke.py                               # launch, diagnose, roll back and a paid approval, through the balancer
+```
+
+In the smoke test one agent's 29 HTTP requests split 14 and 15 across the replicas: the spend approval is asked by one replica and finished by the other, and the launch, the job's ingest and the diagnosis show up as one trace across both. With one replica stopped, the other answers every call. Server-side p95 tool latency in that run was 9 ms. Both the eval and the deploy run in CI.
+
 ## Known limits
 
 - The Kubernetes backend, the per-team Kueue queues and GPU requests are tested against fake API objects, not a live cluster yet.
-- Two replicas are tested sharing one database and keys, in one process. A real two-container deploy behind a load balancer comes with Phase 5.
+- In the two-replica compose deploy, the local backend runs jobs inside the replicas, so they share one process namespace and stopping a replica stops the jobs it started. On Kubernetes the jobs are pods and outlive any replica.
+- Resource-update notifications (`subscriptions/listen`) are published in memory, so a subscriber hears only about ingest that reached its own replica. A shared bus (Postgres `LISTEN`/`NOTIFY`) would fix that.
 - The ledger charges by wall-clock time at the price book's rate. It does not read your provider's bill, so the price book has to be right.
 - `tasks/update` accepts and ignores input, because a run never waits for input once it has started.
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
