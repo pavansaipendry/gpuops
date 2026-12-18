@@ -263,8 +263,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--effort", default="low", help="anthropic effort level (default low: this is classification)")
     r.add_argument("--plan", action="store_true", help="anthropic: print the cost estimate and stop")
     wr = sub.add_parser("wrong", help="list the windows a saved run got wrong, without running any model")
-    wr.add_argument("preds", type=Path, help="a .preds.jsonl or .batches.jsonl file")
+    wr.add_argument("preds", type=Path, help="a .preds.jsonl or .batches.jsonl file; a * pattern joins several")
     wr.add_argument("--data", type=Path, default=Path("data/diagnosis"))
+    wr.add_argument("--only", type=Path, default=None, help="only the windows that appear in this other preds file")
     rep = sub.add_parser("report")
     rep.add_argument("--data", type=Path, default=Path("data/diagnosis"))
     args = p.parse_args(argv)
@@ -273,7 +274,9 @@ def main(argv: list[str] | None = None) -> int:
     results.mkdir(exist_ok=True)
     if args.cmd == "wrong":
         truth = {r["id"]: r for r in read_jsonl(args.data / "windows.jsonl.gz")}
-        preds = [p for p in read_jsonl(args.preds) if p["id"] in truth]
+        keep = {p["id"] for p in read_jsonl(args.only)} if args.only else set(truth)
+        preds = [p for f in sorted(args.preds.parent.glob(args.preds.name)) for p in read_jsonl(f)]
+        preds = [p for p in preds if p["id"] in truth and p["id"] in keep]
         bad = 0
         for p in preds:
             label = truth[p["id"]]["label"]
