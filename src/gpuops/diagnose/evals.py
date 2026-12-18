@@ -262,12 +262,35 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--max-usd", type=float, default=0.25, help="hard cap for anthropic backends (default 0.25)")
     r.add_argument("--effort", default="low", help="anthropic effort level (default low: this is classification)")
     r.add_argument("--plan", action="store_true", help="anthropic: print the cost estimate and stop")
+    wr = sub.add_parser("wrong", help="list the windows a saved run got wrong, without running any model")
+    wr.add_argument("preds", type=Path, help="a .preds.jsonl or .batches.jsonl file")
+    wr.add_argument("--data", type=Path, default=Path("data/diagnosis"))
     rep = sub.add_parser("report")
     rep.add_argument("--data", type=Path, default=Path("data/diagnosis"))
     args = p.parse_args(argv)
 
     results = args.data / "evals"
     results.mkdir(exist_ok=True)
+    if args.cmd == "wrong":
+        truth = {r["id"]: r for r in read_jsonl(args.data / "windows.jsonl.gz")}
+        preds = [p for p in read_jsonl(args.preds) if p["id"] in truth]
+        bad = 0
+        for p in preds:
+            label = truth[p["id"]]["label"]
+            d = p.get("diagnosis") or {}
+            if p.get("ok") and d.get("failure_class") == label["failure_class"]:
+                continue
+            bad += 1
+            print(
+                f"{p['id']}: truth {label['failure_class']} at {label['onset_step']}, "
+                f"model {d.get('failure_class', 'no answer')} at {d.get('onset_step')}"
+            )
+            for line in d.get("evidence", [])[:3]:
+                print(f"    - {line}")
+            if not p.get("ok"):
+                print(f"    error: {p.get('error')}")
+        print(f"{bad} wrong out of {len(preds)}")
+        return 0
     if args.cmd == "report":
         print(report(results))
         return 0
