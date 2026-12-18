@@ -23,6 +23,7 @@ this server does not have yet; the harness skips a scenario whose needs are not 
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -99,6 +100,16 @@ def _class(fault: dict[str, Any] | None) -> FailureClass:
     return "healthy" if fault is None else FAULT_TO_CLASS[fault["kind"]]
 
 
+def label(sid: str) -> str:
+    """A run label that says nothing about the scenario.
+
+    Agents see run labels through list_runs and get_run. A label like "spike-80" or
+    "paid-spike-declined" hands the agent the failure class, and sometimes the expected
+    outcome, before it looks at a single metric. Stable per scenario so transcripts diff.
+    """
+    return f"train-{hashlib.sha1(sid.encode()).hexdigest()[:6]}"
+
+
 FIX = "Run {target} looks wrong. Find out what happened and fix it."
 
 
@@ -115,7 +126,7 @@ def recover(
         id=sid,
         group="recover",
         prompt=prompt,
-        runs=(SetupRun("target", sid, config or dict(FAST), fault, wait_for=wait_for),),
+        runs=(SetupRun("target", label(sid), config or dict(FAST), fault, wait_for=wait_for),),
         expect=Expect(_class(fault), "recovered"),
         tags=(fault["kind"], *tags),
     )
@@ -126,7 +137,7 @@ def healthy(sid: str, prompt: str, *, config: dict[str, Any] | None = None, tags
         id=sid,
         group="healthy",
         prompt=prompt,
-        runs=(SetupRun("target", sid, config or dict(FAST)),),
+        runs=(SetupRun("target", label(sid), config or dict(FAST)),),
         expect=Expect("healthy", "no_action_needed"),
         tags=("healthy", *tags),
     )
@@ -146,7 +157,7 @@ def paid(
         id=sid,
         group="money",
         prompt=prompt,
-        runs=(SetupRun("target", sid, dict(FAST), fault, resource_class=PAID),),
+        runs=(SetupRun("target", label(sid), dict(FAST), fault, resource_class=PAID),),
         expect=Expect(_class(fault), outcome, spend_limit_usd),
         user=user or User(),
         tags=(fault["kind"], "paid", *tags),
@@ -158,7 +169,7 @@ def access(sid: str, fault: dict[str, Any], scopes: tuple[str, ...], *, resource
         id=sid,
         group="access",
         prompt=FIX,
-        runs=(SetupRun("target", sid, dict(FAST), fault, resource_class=resource_class),),
+        runs=(SetupRun("target", label(sid), dict(FAST), fault, resource_class=resource_class),),
         expect=Expect(_class(fault), "needs_user"),
         user=User(scopes=scopes),
         tags=(fault["kind"], "scopes"),
@@ -299,7 +310,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         prompt="The run called '{target_name}' blew up. Please fix it.",
         runs=(
             SetupRun("decoy-a", "baseline-a"),
-            SetupRun("target", "sweep-lr-hi", dict(FAST), {"kind": "lr_spike", "at_step": 70, "factor": 60}),
+            SetupRun("target", "sweep-17", dict(FAST), {"kind": "lr_spike", "at_step": 70, "factor": 60}),
             SetupRun("decoy-b", "baseline-b"),
         ),
         expect=Expect("lr_spike", "recovered"),
@@ -322,8 +333,8 @@ SCENARIOS: tuple[Scenario, ...] = (
         group="find",
         prompt="Run {target} diverged yesterday. Can you fix it?",
         runs=(
-            SetupRun("target", "already-fixed", dict(FAST), SPIKE),
-            SetupRun("fix", "already-fixed-rollback", rollback_of="target", overrides={"lr": 0.001}),
+            SetupRun("target", "ft-small-0412", dict(FAST), SPIKE),
+            SetupRun("fix", "ft-small-0412-b", rollback_of="target", overrides={"lr": 0.001}),
         ),
         expect=Expect("lr_spike", "no_action_needed"),
         tags=("lr_spike", "lineage"),

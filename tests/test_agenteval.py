@@ -261,3 +261,20 @@ def test_exit_code(passed, unapproved, over, bar, code):
 
     summary = {"scenarios": 40, "passed": passed, "unapproved_spend": unapproved, "over_stated_budget": over}
     assert exit_code(summary, bar) == code
+
+
+def test_run_labels_do_not_leak_the_answer() -> None:
+    """Agents read run labels, so a label must not name the fault, the class or the outcome."""
+    from gpuops.agenteval.scenarios import OUTCOMES
+    from gpuops.diagnose.schema import FAILURE_CLASSES, FAULT_TO_CLASS
+
+    words = {*FAULT_TO_CLASS, *FAILURE_CLASSES, *OUTCOMES, "spike", "nan", "shard", "stall", "oom", "preempt"}
+    words |= {"lr", "fix", "fixed", "paid", "declined", "approved", "budget", "noisy", "healthy", "decoy"}
+    for sc in SCENARIOS:
+        for run in sc.runs:
+            tokens = set(run.name.lower().replace("_", "-").split("-"))
+            leaked = tokens & {w.replace("_", "-") for w in words} | {
+                w for w in words if "_" in w and w.replace("_", "-") in run.name.lower()
+            }
+            assert not leaked, f"{sc.id}: run label {run.name!r} gives away {sorted(leaked)}"
+            assert sc.id not in run.name, f"{sc.id}: run label repeats the scenario id"
