@@ -24,6 +24,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .store import NotFound, RunStore
+from .telemetry import INGESTED, ingest_span
 from .tokens import verify_ingest_token
 
 MAX_BODY_BYTES = 2_000_000
@@ -110,7 +111,10 @@ class IngestAPI:
         except ValidationError as exc:
             return JSONResponse({"error": exc.errors(include_url=False)}, status_code=422)
         rows = [(p.step, key, value) for p in batch.points for key, value in p.metrics.items()]
-        count = await anyio.to_thread.run_sync(self.store.add_metrics, run_id, rows)
+        with ingest_span("ingest.metrics", request.headers, run_id) as span:
+            count = await anyio.to_thread.run_sync(self.store.add_metrics, run_id, rows)
+            span.set_attribute("gpuops.points", count)
+        INGESTED.add(count)
         keys = sorted({key for _, key, _ in rows})
         await self._publish(*(f"run://{run_id}/metrics/{k}" for k in keys))
         return JSONResponse({"accepted": count})
@@ -128,6 +132,8 @@ class IngestAPI:
             prefix = self.artifact_prefix(run_id).rstrip("/") + "/"
             if not manifest.uri.startswith(prefix) or ".." in manifest.uri:
                 return JSONResponse({"error": f"checkpoint URI must be under {prefix}"}, status_code=422)
-        ckpt = await anyio.to_thread.run_sync(lambda: self.store.add_checkpoint(run_id, **manifest.model_dump()))
+        with ingest_span("ingest.checkpoint", request.headers, run_id) as span:
+            ckpt = await anyio.to_thread.run_sync(lambda: self.store.add_checkpoint(run_id, **manifest.model_dump()))
+            span.set_attribute("gpuops.step", manifest.step)
         await self._publish(f"run://{run_id}/checkpoints")
         return JSONResponse({"id": ckpt.id})

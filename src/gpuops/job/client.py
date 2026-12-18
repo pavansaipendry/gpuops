@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 
@@ -14,7 +15,14 @@ class IngestClient:
         self.base = base_url.rstrip("/")
         self.run_id = run_id
         self.retries = retries
-        self._http = httpx.Client(timeout=10.0, headers={"Authorization": f"Bearer {token}"})
+        headers = {"Authorization": f"Bearer {token}"}
+        # The server hands the job the trace it was launched under; sending it back ties the job's
+        # metrics and checkpoints to the tool call that started it.
+        if traceparent := os.environ.get("TRACEPARENT"):
+            headers["traceparent"] = traceparent
+            if tracestate := os.environ.get("TRACESTATE"):
+                headers["tracestate"] = tracestate
+        self._http = httpx.Client(timeout=10.0, headers=headers)
         self._buffer: list[dict] = []
 
     def _post(self, path: str, payload: dict) -> None:

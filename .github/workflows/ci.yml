@@ -63,3 +63,47 @@ jobs:
       - run: pytest -q tests/test_keycloak.py
         env:
           GPUOPS_TEST_KEYCLOAK_URL: http://127.0.0.1:8081
+
+  agent-eval:
+    # The 40 agent scenarios with the scripted agent: real CPU training jobs with injected faults.
+    # Any spend the user did not approve fails it; the pass rate has to stay at 90% or better.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e ".[dev]"
+      - run: python -m gpuops.agenteval run --agent scripted --jobs 3 --out agenteval-results --fail-under 0.9
+      - if: always()
+        run: cat agenteval-results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agenteval-results
+          path: agenteval-results
+
+  deploy:
+    # Two replicas behind nginx with Postgres, Jaeger, Prometheus and Grafana, then the smoke test
+    # through the balancer: one agent's calls land on both replicas and the run still recovers.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - working-directory: deploy/compose
+        run: |
+          printf 'GPUOPS_STATE_KEYS=%s\nGPUOPS_INGEST_SECRET=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+          docker compose up -d --build --wait --wait-timeout 300
+      - run: python deploy/compose/smoke.py
+      - name: traces reached Jaeger and metrics reached Prometheus
+        run: |
+          sleep 20
+          curl -sf 'http://127.0.0.1:16686/api/services' | grep -q gpuops
+          curl -sf 'http://127.0.0.1:9090/api/v1/query?query=gpuops_tool_calls_total' | grep -q launch_run
+      - if: failure()
+        working-directory: deploy/compose
+        run: docker compose logs --tail 200

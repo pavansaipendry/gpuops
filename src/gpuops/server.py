@@ -44,6 +44,7 @@ from .models import (
 from .service import RunService, ServiceError
 from .store import NotFound, RunStore
 from .tasks import TasksExtension, TaskStore
+from .telemetry import APPROVALS, DIAGNOSES, RUNS_STARTED, ToolMetrics, TracedBackend, observe_state
 
 log = logging.getLogger("gpuops")
 
@@ -148,7 +149,8 @@ class App:
         self.db.migrate()
         self.store = RunStore(self.db)
         self.backend = backend or make_backend(settings)
-        self.service = RunService(settings, self.store, self.backend)
+        # Spans around submit/cancel and trace context handed to the job; app.backend stays the raw one.
+        self.service = RunService(settings, self.store, TracedBackend(self.backend))
         self.tasks = TaskStore(self.db)
         self.bus = bus or InMemorySubscriptionBus()
         self.ingest = IngestAPI(
@@ -160,6 +162,7 @@ class App:
             )
         self.auth_enabled = token_verifier is not None
         self.mcp = build_server(self, token_verifier)
+        observe_state(self)
 
     @asynccontextmanager
     async def sweeper(self) -> AsyncIterator[None]:
@@ -213,6 +216,8 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
     )
     # Outside the request-state boundary (index 0 is OpenTelemetry), so it sees sealed tokens.
     mcp.middleware.insert(1, ApprovalReplayGuard(app.db))
+    # Right after the SDK's span, so it times everything the server does for a call.
+    mcp.middleware.insert(1, ToolMetrics())
 
     # -- approval ----------------------------------------------------------------
 
@@ -268,6 +273,11 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         finetune: FinetuneConfig | None = None,
     ) -> float | None:
         est = await _call(service.estimate, config, rc, principal(), step, finetune)
+        if est.needs_approval and principal().has(SPEND) and est.within_budget is not False:
+            answer = (
+                "cannot_ask" if isinstance(approval, _CannotAsk) else ("approved" if approval.approve else "declined")
+            )
+            APPROVALS.add(1, {"answer": answer, "resource_class": rc})
         if isinstance(approval, _CannotAsk):
             raise ToolError(
                 f"This run can cost up to {_money(est.max_usd)}, which needs the user's approval, but this "
@@ -295,7 +305,7 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         """Start a training run. Returns the run, including its run_id. Runs that cost money must fit
         the caller's budget, and above the approval threshold the user is asked first."""
         approved = await approved_amount(approval, config, resource_class)
-        return await _call(
+        run = await _call(
             service.launch,
             name,
             config,
@@ -304,6 +314,8 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
             resource_class=resource_class,
             approved_usd=approved,
         )
+        RUNS_STARTED.add(1, {"kind": "launch", "resource_class": run.resource_class})
+        return run
 
     @mcp.tool(annotations=WRITES)
     async def retrain_diagnoser(
@@ -317,7 +329,7 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         training metrics like any other run and is stopped at its time cap."""
         finetune = finetune or FinetuneConfig()
         approved = await approved_amount(approval, None, resource_class, 0, finetune)
-        return await _call(
+        run = await _call(
             service.launch_finetune,
             name,
             finetune,
@@ -325,6 +337,8 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
             resource_class=resource_class,
             approved_usd=approved,
         )
+        RUNS_STARTED.add(1, {"kind": "retrain", "resource_class": run.resource_class})
+        return run
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_run(run_id: str) -> Run:
@@ -390,7 +404,16 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         """Name what went wrong with a run (healthy, lr_spike, nan_loss, data_stall, oom, bad_shard or
         preemption), the step it started, the evidence from the run's own metrics and logs, and the
         one recovery action to take. Read-only: it never changes the run."""
-        return await _call(service.diagnose, run_id, principal())
+        result = await _call(service.diagnose, run_id, principal())
+        DIAGNOSES.add(
+            1,
+            {
+                "failure_class": str(result.diagnosis.failure_class),
+                "diagnosed_by": result.diagnosed_by,
+                "fallback": result.fallback_reason is not None,
+            },
+        )
+        return result
 
     @mcp.tool(annotations=WRITES)
     async def rollback_run(
@@ -411,9 +434,11 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         caller = principal()
         config, rc, step = await _call(service.rollback_plan, run_id, checkpoint_id, overrides, caller)
         approved = await approved_amount(approval, config, rc, step)
-        return await _call(
+        child = await _call(
             service.rollback, run_id, checkpoint_id, overrides, cancel_parent, caller=caller, approved_usd=approved
         )
+        RUNS_STARTED.add(1, {"kind": "rollback", "resource_class": child.resource_class})
+        return child
 
     # -- resources -----------------------------------------------------------------
 

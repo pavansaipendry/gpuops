@@ -1,0 +1,20 @@
+[
+  {
+    "name": "cpu",
+    "hourly_usd": 0.0,
+    "effective_flops": 4e10,
+    "backends": ["local", "kubernetes"],
+    "cpu": "1",
+    "memory": "1Gi",
+    "description": "One CPU core. Free."
+  },
+  {
+    "name": "gpu-sim",
+    "hourly_usd": 3.6,
+    "effective_flops": 4e10,
+    "backends": ["local"],
+    "cpu": "1",
+    "memory": "1Gi",
+    "description": "A CPU job billed at a GPU price, so budgets and approvals can be tried with no real GPU. Nothing is charged to any card."
+  }
+]
