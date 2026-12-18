@@ -29,6 +29,7 @@ import json
 import statistics
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -222,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     rows = test_rows(args.data, args.split, args.limit)
+    mix = Counter(r["label"]["failure_class"] for r in rows)
+    print(f"{len(rows)} {args.split} windows: " + ", ".join(f"{k} {v}" for k, v in sorted(mix.items())))
     cost: float | None = None
     if args.backend.startswith("anthropic:"):
         model = args.backend.removeprefix("anthropic:")
