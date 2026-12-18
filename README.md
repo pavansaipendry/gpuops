@@ -331,10 +331,12 @@ The model's input gained one section, "Outlier steps", which lists every slow st
 |---|---|---|---|---|---|---|
 | Rules | test (215) | 0.372 | 0.543 | 1.0 | 0.672 | 1.0 |
 | Rules | hard (747) | 0.216 | 0.497 | 1.0 | 0.531 | 1.0 |
-| Llama 3.2 3B, untuned | test (215) | | | | | |
-| Llama 3.2 3B, untuned | hard (747) | | | | | |
-| Fine-tuned, 4 x L4 | test (215) | | | | | |
-| Fine-tuned, 4 x L4 | hard (747) | | | | | |
+| Llama 3.2 3B, untuned | test (215) | 0.828 | 0.813 | 0.995 | 0.669 | 0.907 |
+| Llama 3.2 3B, untuned | hard (747) | 0.732 | 0.759 | 0.997 | 0.375 | 0.933 |
+| Fine-tuned, 4 x L4 | test (215) | 0.977 | 0.985 | 1.0 | | |
+| Fine-tuned, 4 x L4 | hard (747) | 0.914 | 0.947 | 1.0 | 0.743 | 0.987 |
+
+This time the benchmark has room in it. The rules get about a third of the test windows right. The untuned 3B model reading the same outlier lines does much better (0.83), but it is weaker at pinning the step where the fault started and cites numbers that aren't in its input about one answer in ten. Fine-tuning on 1,663 windows takes test accuracy to 0.98, and on the hard set, which differs from training in model shape, noise and fault ranges, it holds at 0.91 with the onset step right three times out of four, against 0.38 for the base model. Run `20261217-174022-4xL4`, trained in 18.7 minutes on 4 x L4.
 
 The rules now mistake almost every harmless slow step for a stall and every LR spike for a stall or a bad shard. The classes are still separable from the input: every labelled stall, bad shard and LR spike shows in the outlier lines at its onset step, and every template answer cites numbers that are in its input.
 
