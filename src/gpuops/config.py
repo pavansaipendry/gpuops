@@ -33,6 +33,10 @@ class Settings:
     ingest_host: str = "127.0.0.1"
     ingest_port: int = 8765
 
+    public_ingest_url: str = ""
+    """Base URL handed to training jobs that gpuops does not launch (`register_run`). They often run on
+    another machine, so this is usually a public address. Empty means `ingest_url`."""
+
     ingest_secret: str = field(default_factory=lambda: secrets.token_hex(32))
     """Key for per-run ingest tokens. Set it explicitly when you run more than one replica."""
 
@@ -113,6 +117,7 @@ class Settings:
             "ingest_url": _env("GPUOPS_INGEST_URL", cls.ingest_url),
             "ingest_host": _env("GPUOPS_INGEST_HOST", cls.ingest_host),
             "ingest_port": int(_env("GPUOPS_INGEST_PORT", str(cls.ingest_port))),
+            "public_ingest_url": _env("GPUOPS_PUBLIC_INGEST_URL", cls.public_ingest_url),
             "python": _env("GPUOPS_PYTHON", cls.python),
             "local_job_dir": _env("GPUOPS_LOCAL_JOB_DIR", cls.local_job_dir),
             "k8s_namespace": _env("GPUOPS_K8S_NAMESPACE", cls.k8s_namespace),
@@ -141,6 +146,10 @@ class Settings:
         if secret := os.environ.get("GPUOPS_INGEST_SECRET"):
             kwargs["ingest_secret"] = secret
         return cls(**kwargs)  # type: ignore[arg-type]
+
+    @property
+    def external_ingest_url(self) -> str:
+        return (self.public_ingest_url or self.ingest_url).rstrip("/")
 
     def artifact_uri(self, *parts: str) -> str:
         """Join `parts` under the artifact root and return a URI the job can write to."""

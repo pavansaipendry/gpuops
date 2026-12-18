@@ -28,7 +28,7 @@ async def test_metrics_need_the_runs_own_token(app, client):
     assert (await client.post(f"/v1/runs/{a.id}/metrics", json=body, headers=auth(b.id))).status_code == 401
     ok = await client.post(f"/v1/runs/{a.id}/metrics", json=body, headers=auth(a.id))
     assert ok.status_code == 200
-    assert ok.json() == {"accepted": 1}
+    assert ok.json() == {"accepted": 1, "status": "running"}
 
 
 async def test_nan_and_infinity_are_accepted(app, client):

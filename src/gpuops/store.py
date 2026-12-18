@@ -15,6 +15,7 @@ from typing import Any
 from .db import Database
 from .models import (
     Checkpoint,
+    ExternalRunConfig,
     FaultSpec,
     FinetuneConfig,
     MetricPoint,
@@ -66,14 +67,15 @@ class RunStore:
         max_seconds: float | None = None,
         approved_usd: float | None = None,
         finetune: FinetuneConfig | None = None,
+        external: ExternalRunConfig | None = None,
         run_id: str | None = None,
     ) -> Run:
         run_id = run_id or new_id("run")
         now = time.time()
         self.db.execute(
             "INSERT INTO runs (id, name, status, backend, config, fault, parent_run_id, resume_checkpoint_id,"
-            " created_at, owner, team, resource_class, estimate_usd, max_usd, max_seconds, approved_usd, finetune)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " created_at, owner, team, resource_class, estimate_usd, max_usd, max_seconds, approved_usd, finetune,"
+            " external) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 name,
@@ -92,6 +94,7 @@ class RunStore:
                 max_seconds,
                 approved_usd,
                 finetune.model_dump_json() if finetune else None,
+                external.model_dump_json() if external else None,
             ),
         )
         return self.get_run(run_id)
@@ -126,6 +129,7 @@ class RunStore:
             max_seconds=row["max_seconds"],
             approved_usd=row["approved_usd"],
             finetune=FinetuneConfig.model_validate_json(row["finetune"]) if row.get("finetune") else None,
+            external=ExternalRunConfig.model_validate_json(row["external"]) if row.get("external") else None,
         )
 
     def get_run(self, run_id: str) -> Run:
@@ -160,6 +164,34 @@ class RunStore:
         self.db.execute(
             "UPDATE runs SET backend_ref = ?, started_at = ? WHERE id = ?", (backend_ref, time.time(), run_id)
         )
+
+    def _lock_run(self, run_id: str) -> None:
+        """Serialise writers of one run's row across replicas. Call inside a transaction. SQLite needs
+        nothing: its transactions already take the write lock up front."""
+        if self.db.dialect == "postgres":
+            self.db.execute("SELECT id FROM runs WHERE id = ? FOR UPDATE", (run_id,))
+
+    def mark_reporting(self, run_id: str) -> bool:
+        """A run that trains outside gpuops has sent its first report: it is running from now on."""
+        return (
+            self.db.execute(
+                "UPDATE runs SET status = ?, started_at = COALESCE(started_at, ?) WHERE id = ? AND status = ?",
+                (RunStatus.RUNNING.value, time.time(), run_id, RunStatus.QUEUED.value),
+            )
+            > 0
+        )
+
+    def update_external_config(self, run_id: str, config: ExternalRunConfig) -> ExternalRunConfig:
+        """Merge what a run reported about its hyperparameters into what gpuops already knew."""
+        with self.db.transaction():
+            self._lock_run(run_id)
+            row = self.db.fetchone("SELECT external FROM runs WHERE id = ?", (run_id,))
+            if row is None:
+                raise NotFound(f"no run with id {run_id!r}")
+            current = ExternalRunConfig.model_validate_json(row["external"]) if row["external"] else ExternalRunConfig()
+            merged = current.merged(config)
+            self.db.execute("UPDATE runs SET external = ? WHERE id = ?", (merged.model_dump_json(), run_id))
+        return merged
 
     def set_status(
         self,
@@ -216,6 +248,32 @@ class RunStore:
         points = [MetricPoint(step=r["step"], value=_value(r)) for r in rows if _value(r) is not None]
         next_since = rows[-1]["step"] if more and rows else None
         return points, next_since
+
+    # -- logs of runs that train outside gpuops ------------------------------
+
+    def add_logs(self, run_id: str, lines: list[str], *, keep: int, ts: float | None = None) -> int:
+        """Append `lines` and keep only the newest `keep` lines of the run. Line numbers keep counting
+        up, so a reader's cursor stays valid after old lines are dropped. Returns the newest line number."""
+        ts = ts or time.time()
+        with self.db.transaction():
+            self._lock_run(run_id)  # two batches must not take the same line numbers
+            row = self.db.fetchone("SELECT MAX(seq) AS last FROM run_logs WHERE run_id = ?", (run_id,))
+            last = row["last"] if row and row["last"] is not None else 0
+            self.db.executemany(
+                "INSERT INTO run_logs (run_id, seq, line, ts) VALUES (?, ?, ?, ?)",
+                [(run_id, last + i, line, ts) for i, line in enumerate(lines, start=1)],
+            )
+            last += len(lines)
+            self.db.execute("DELETE FROM run_logs WHERE run_id = ? AND seq <= ?", (run_id, last - keep))
+        return last
+
+    def read_logs(self, run_id: str, *, since: int = 0, limit: int = 200) -> tuple[list[str], int]:
+        """Lines after line number `since`, oldest first, and the cursor to pass next time."""
+        rows = self.db.fetchall(
+            "SELECT seq, line FROM run_logs WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+            (run_id, since, limit),
+        )
+        return [r["line"] for r in rows], (rows[-1]["seq"] if rows else since)
 
     # -- checkpoints ---------------------------------------------------------
 

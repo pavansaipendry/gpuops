@@ -67,7 +67,7 @@ def db(request: pytest.FixtureRequest, tmp_path: Path):
         database = Database(f"sqlite:///{tmp_path / 'gpuops.db'}")
     else:
         database = Database(os.environ["GPUOPS_TEST_POSTGRES_URL"])
-        for table in ("checkpoints", "metrics", "ledger", "budgets", "tasks", "used_approvals", "runs"):
+        for table in ("run_logs", "checkpoints", "metrics", "ledger", "budgets", "tasks", "used_approvals", "runs"):
             database.execute(f"DROP TABLE IF EXISTS {table}")
     database.migrate()
     yield database
@@ -123,3 +123,34 @@ def fake_backend() -> FakeBackend:
 @pytest.fixture
 def app(settings: Settings, db: Database, fake_backend: FakeBackend) -> App:
     return App(settings, backend=fake_backend, db=db)
+
+
+@pytest.fixture
+def ingest_server(app: App, settings: Settings):
+    """The app's ingest API served over real HTTP on a background thread, for clients that are not
+    async (the reporter, and jobs in a subprocess). Yields its base URL."""
+    import threading
+    import time
+
+    import uvicorn
+    from starlette.applications import Starlette
+
+    server = uvicorn.Server(
+        uvicorn.Config(
+            Starlette(routes=app.ingest.routes()),
+            host="127.0.0.1",
+            port=settings.ingest_port,
+            log_level="warning",
+            lifespan="off",
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("the ingest server did not start")
+        time.sleep(0.02)
+    yield settings.ingest_url
+    server.should_exit = True
+    thread.join(10)

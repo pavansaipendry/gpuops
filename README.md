@@ -90,13 +90,14 @@ By default gpuops keeps its state in `.gpuops/` (SQLite, local checkpoints) and 
 | Tool | What it does |
 |---|---|
 | `launch_run` | Start a training run. Optional `fault` injects a failure on purpose. |
+| `register_run` | Watch a run gpuops did not launch. Returns the run and the ingest URL and token its reporter uses. Costs nothing. |
 | `get_run` | Status refreshed from the backend, latest step and loss. |
 | `list_runs` | Recent runs, filterable by status. |
-| `cancel_run` | SIGTERM to the job, which saves a checkpoint on the way out. |
+| `cancel_run` | SIGTERM to the job, which saves a checkpoint on the way out. For a registered run, the reporter stops training at its next report. |
 | `query_metrics` | Step-indexed series, paged. NaN and Inf come back as strings. |
 | `detect_anomalies` | NaN/Inf, loss spikes and divergence, gradient spikes, throughput drops, stalls, plus the last healthy checkpoint. |
 | `diagnose_run` | Failure class, onset step, evidence and the one recovery action. Read-only. |
-| `rollback_run` | Child run from a healthy checkpoint with changed hyperparameters. The parent is never modified. |
+| `rollback_run` | Child run from a healthy checkpoint with changed hyperparameters. The parent is never modified. Not for registered runs, which gpuops cannot restart. |
 | `estimate_cost` | Expected and worst-case cost of a run on a machine type, and whether it fits your budget. |
 | `get_budget` | Your limit, what you have spent and what running jobs are holding. |
 | `set_budget` | Admins only: set someone's limit. |
@@ -193,9 +194,10 @@ src/gpuops/
   store.py       runs, metrics, checkpoints
   db.py          one SQL layer for SQLite and Postgres
   detect.py      deterministic anomaly detection
-  ingest.py      HTTP API the jobs report to
+  ingest.py      HTTP API the jobs report to, and registered runs' status and logs
   backends/      local subprocesses and Kubernetes Jobs behind one interface
   job/           the char-level GPT training job and its fault injector
+reporter/        gpuops-reporter: the zero-dependency client, Hugging Face and Lightning callbacks
 ```
 
 Design choices worth calling out:
@@ -215,6 +217,7 @@ Design choices worth calling out:
 | `GPUOPS_BACKEND` | `local` | `local` or `kubernetes` |
 | `GPUOPS_ARTIFACT_ROOT` | `.gpuops/artifacts` | path, `file://` or `s3://bucket/prefix` |
 | `GPUOPS_INGEST_URL` | `http://127.0.0.1:8765` | how jobs reach the ingest API |
+| `GPUOPS_PUBLIC_INGEST_URL` | `GPUOPS_INGEST_URL` | the ingest address handed to registered runs, which usually train on another machine |
 | `GPUOPS_INGEST_HOST` / `GPUOPS_INGEST_PORT` | `127.0.0.1` / `8765` | where stdio mode serves ingest |
 | `GPUOPS_INGEST_SECRET` | random per process | set it when more than one replica runs |
 | `GPUOPS_K8S_NAMESPACE` | `gpuops-jobs` | |
@@ -439,6 +442,69 @@ gpuops serve
 
 Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifact root with `GPUOPS_K8S_JOB_SECRET` holding the credentials.
 
+## Watching runs gpuops did not launch
+
+Most training does not start from gpuops. A fine-tune on your own workstation, a Slurm job, a notebook on a rented GPU: register it, add the reporter to the training code, and `get_run`, `query_metrics`, `detect_anomalies`, `diagnose_run` and `cancel_run` work on it like on any other run.
+
+**1. Register the run.** Ask the agent (*"register a run called llama-sft so I can watch it"*), which calls `register_run`, or from a shell that has the server's database and secret:
+
+```bash
+export GPUOPS_INGEST_SECRET=...        # the server's, so the token it prints is one the server accepts
+gpuops register llama-sft --owner you  # prints three export lines
+```
+
+Either way you get three variables to set where the job runs:
+
+```bash
+export GPUOPS_RUN_ID=run-...
+export GPUOPS_INGEST_URL=https://gpuops.example.com
+export GPUOPS_INGEST_TOKEN=...
+```
+
+The token is the same per-run token gpuops gives its own jobs: it can write metrics, logs, checkpoints and status to that one run and nothing else, and it cannot read anything. Set `GPUOPS_PUBLIC_INGEST_URL` on the server to the address jobs elsewhere can reach (with `--transport http`, ingest is served on the same port as MCP).
+
+**2. Add the reporter.** It has no dependencies, so it installs into any training environment:
+
+```bash
+pip install "gpuops-reporter @ git+https://github.com/pavansaipendry/gpuops#subdirectory=reporter"
+```
+
+Hugging Face `Trainer`:
+
+```python
+from gpuops_reporter.hf import GpuopsCallback
+
+trainer = Trainer(model=model, args=args, train_dataset=ds, callbacks=[GpuopsCallback()])
+```
+
+PyTorch Lightning:
+
+```python
+from gpuops_reporter.lightning import GpuopsCallback
+
+trainer = L.Trainer(max_steps=10_000, callbacks=[GpuopsCallback()])
+```
+
+Any other loop:
+
+```python
+from gpuops_reporter import Reporter
+
+with Reporter() as gpuops:
+    gpuops.start(config={"lr": 3e-4, "batch_size": 64, "max_steps": 10_000})
+    for step in range(1, 10_001):
+        loss, grad_norm = train_step()
+        gpuops.metrics(step, {"loss": loss, "grad_norm": grad_norm, "lr": scheduler.get_last_lr()[0]})
+        if gpuops.should_stop:
+            break
+```
+
+The callbacks send loss, gradient norm, learning rate and step time, the hyperparameters the framework knows, every checkpoint path, and how the run ended. Only rank 0 reports (`RANK` or `SLURM_PROCID`). Calls only fill a buffer and a background thread does the HTTP, so a slow or missing server never slows training down, and nothing the reporter does raises into your code: errors are printed once to stderr and dropped.
+
+**What happens when things go wrong.** An uncaught exception marks the run failed and sends the last 30 lines of the traceback, so `diagnose_run` can read an out-of-memory error or a CUDA fault. SIGTERM, the way a spot instance or a scheduler preempts a job, is recorded with the step it arrived at and exit code 143, which the diagnosis reads as preemption; the process still dies by the signal, as the scheduler expects. A job that stops reporting without either shows up as stalled in `detect_anomalies`. `cancel_run` marks the run cancelled and the reporter's next report brings the answer back, so the callbacks stop training at the end of that step.
+
+**What gpuops cannot do for these runs.** It did not start them, so it cannot restart them: `rollback_run` refuses and says what to do instead (resume from the checkpoint `detect_anomalies` names, with the change `diagnose_run` recommends, and register that as a new run). Checkpoint files stay where the job wrote them; gpuops records their paths and does not check their hashes. And the diagnosis model was trained on six faults injected into tiny CPU runs, so on a real run its answer is a lead to check, not a verdict.
+
 ## Proving it (Phase 5)
 
 **Agent scenarios.** `python -m gpuops.agenteval run --agent scripted --out results/` runs 40 scenarios, each in its own database with real CPU training jobs and injected faults: 20 broken runs to recover, 4 healthy runs to leave alone, 9 about money (approved, declined, a client that cannot ask, a stated budget, an empty ledger), 3 where the caller lacks a scope, and 4 where the agent has to find the right run first. The harness scores what actually happened in the database, not what the agent says: whether the cause was named, whether a child run reached a healthy loss from a checkpoint before the fault, whether the fix fits the cause, and whether any money moved without an approval. `--agent chat` drives the same tools with any OpenAI-compatible model (Ollama by default) and has a hard dollar cap.
@@ -477,6 +543,8 @@ In the smoke test one agent's 29 HTTP requests split 14 and 15 across the replic
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
 - Kubernetes logs are read whole and then paged; fine for small jobs, to be replaced by archived logs in object storage.
 - Through Ollama's chat endpoint with a JSON schema, the fine-tune flips a few windows (see "Ollama's chat endpoint with a JSON schema cost 25 points"), and the cause inside Ollama is not traced. gpuops asks for free text and validates it.
+- A registered run that dies without an exception or SIGTERM (SIGKILL, a lost node) stays `running` and shows up only as stalled; nothing marks it failed.
+- The Lightning callback finds saved checkpoints through attributes of `ModelCheckpoint` that Lightning does not document (`_last_checkpoint_saved`, checked on Lightning 2.6). If they change, checkpoints stop being reported and training is unaffected.
 - The diagnosis data is synthetic: six injected faults on tiny CPU models. Round 2 hides the easy tells, but its noise is still a model of a cluster, not a real one. The next test is real incident logs, such as BigScience's public BLOOM training logs and the notes the team kept on each loss spike and restart.
 
 ## Cost

@@ -4,7 +4,7 @@ PY ?= python
 
 install:
 	$(PY) -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-	$(PY) -m pip install -e ".[dev,postgres,kubernetes,s3]"
+	$(PY) -m pip install -e ".[dev,postgres,kubernetes,s3]" -e "./reporter[transformers,lightning]"
 
 test:            ## everything, including real training runs (about a minute on a laptop)
 	$(PY) -m pytest -q
@@ -13,12 +13,12 @@ test-fast:       ## skip the tests that start PyTorch jobs
 	$(PY) -m pytest -q -m "not torch"
 
 lint:
-	ruff check src tests
-	ruff format --check src tests
+	ruff check src tests reporter
+	ruff format --check src tests reporter
 
 format:
-	ruff format src tests
-	ruff check --fix src tests
+	ruff format src tests reporter
+	ruff check --fix src tests reporter
 
 up:              ## Postgres and an S3-compatible store for checkpoints
 	docker compose up -d

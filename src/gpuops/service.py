@@ -23,11 +23,14 @@ from .diagnose.schema import ACTION_FOR, DiagnosisInput, DiagnosisResult
 from .diagnose.targets import grounded
 from .diagnose.window import build_input, render
 from .models import (
+    EXTERNAL_BACKEND,
     Budget,
     Checkpoint,
     CheckpointList,
     CostEstimate,
     DetectionReport,
+    ExternalRun,
+    ExternalRunConfig,
     FaultSpec,
     FinetuneConfig,
     LogPage,
@@ -58,6 +61,48 @@ class ServiceError(ValueError):
 
 class ApprovalRequired(ServiceError):
     """A paid launch reached the service without an approval covering its cost."""
+
+
+def _not_ours(run: Run) -> ServiceError:
+    return ServiceError(
+        f"run {run.id} trains outside gpuops, so gpuops cannot restart it. Resume it from your own checkpoint "
+        "(detect_anomalies names the last healthy one) with the change diagnose_run recommends, and register "
+        "the resumed job as a new run."
+    )
+
+
+def register_external_run(
+    settings: Settings,
+    store: RunStore,
+    name: str,
+    config: ExternalRunConfig | None = None,
+    *,
+    owner: str = LOCAL.subject,
+    team: str | None = None,
+) -> ExternalRun:
+    """Create a run for a training job gpuops does not launch, and the token that job reports with.
+
+    The run costs nothing here and has no time cap: gpuops is not paying for it and cannot stop the
+    process. It starts queued, turns running on its first report, and finishes when the job says so
+    (or when someone cancels it, which the job hears at its next report).
+    """
+    run = store.create_run(
+        name=name,
+        backend=EXTERNAL_BACKEND,
+        config=TrainConfig(),
+        owner=owner,
+        team=team,
+        resource_class=EXTERNAL_BACKEND,
+        external=config or ExternalRunConfig(),
+    )
+    token = ingest_token(settings.ingest_secret, run.id)
+    url = settings.external_ingest_url
+    return ExternalRun(
+        run=run,
+        ingest_url=url,
+        ingest_token=token,
+        env={"GPUOPS_RUN_ID": run.id, "GPUOPS_INGEST_URL": url, "GPUOPS_INGEST_TOKEN": token},
+    )
 
 
 class RunService:
@@ -313,6 +358,13 @@ class RunService:
             raise ServiceError(str(exc)) from exc
         return self._start(run, resume=resume)
 
+    # -- runs that train elsewhere ---------------------------------------------
+
+    def register_external(
+        self, name: str, config: ExternalRunConfig | None = None, *, caller: Principal = LOCAL
+    ) -> ExternalRun:
+        return register_external_run(self.settings, self.store, name, config, owner=caller.subject, team=caller.team)
+
     # -- reading -------------------------------------------------------------
 
     def reconcile(self, run_id: str) -> Run:
@@ -388,11 +440,16 @@ class RunService:
         return [self.reconcile(r.id) if not r.status.terminal else r for r in runs]
 
     def logs(self, run_id: str, since: int = 0, limit: int = 200, caller: Principal = LOCAL) -> LogPage:
-        self._owned(run_id, caller)
+        run = self._owned(run_id, caller)
+        limit = max(1, min(limit, 1000))
+        if run.backend == EXTERNAL_BACKEND:
+            lines, next_since = self.store.read_logs(run_id, since=max(0, since), limit=limit)
+            return LogPage(
+                run_id=run_id, lines=lines, next_since=next_since, eof=run.status.terminal and len(lines) < limit
+            )
         ref = self.store.backend_ref(run_id)
         if ref is None:
             return LogPage(run_id=run_id, lines=[], next_since=since, eof=False)
-        limit = max(1, min(limit, 1000))
         chunk = self.backend.logs(ref, since=max(0, since), limit=limit)
         return LogPage(
             run_id=run_id,
@@ -488,11 +545,15 @@ class RunService:
         idle = None
         if run.status == RunStatus.RUNNING:
             idle = time.time() - (run.last_metric_at or run.started_at or run.created_at)
+        if run.backend == EXTERNAL_BACKEND:
+            config = run.external.for_diagnosis() if run.external else {}
+        else:
+            config = run.config.model_dump()
         return build_input(
             run_id=run_id,
             status=run.status.value,
             exit_code=run.exit_code,
-            config=run.config.model_dump(),
+            config=config,
             metrics=metrics,
             logs=lines,
             seconds_since_last_metric=idle,
@@ -546,7 +607,10 @@ class RunService:
         if run.status.terminal:
             raise ServiceError(f"run {run_id} already finished with status {run.status.value}")
         ref = self.store.backend_ref(run_id)
-        self.store.set_status(run_id, RunStatus.CANCELLED, message="cancelled by request")
+        message = "cancelled by request"
+        if run.backend == EXTERNAL_BACKEND:
+            message += "; a job using the gpuops reporter stops at its next report"
+        self.store.set_status(run_id, RunStatus.CANCELLED, message=message)
         try:
             if ref is not None:
                 try:
@@ -575,6 +639,8 @@ class RunService:
         """
         self._owned(run_id, caller)
         parent = self.reconcile(run_id)
+        if parent.backend == EXTERNAL_BACKEND:
+            raise _not_ours(parent)
         if parent.finetune is not None:
             raise ServiceError("a diagnoser retrain keeps no checkpoints to roll back to; start a new retrain")
         overrides = overrides or {}
@@ -627,6 +693,8 @@ class RunService:
         """What a rollback would run (config, resource class, resume step), for estimating before asking."""
         self._owned(run_id, caller)
         parent = self.store.get_run(run_id)
+        if parent.backend == EXTERNAL_BACKEND:
+            raise _not_ours(parent)
         if parent.finetune is not None:
             raise ServiceError("a diagnoser retrain keeps no checkpoints to roll back to; start a new retrain")
         config = TrainConfig.model_validate({**parent.config.model_dump(), **(overrides or {})})

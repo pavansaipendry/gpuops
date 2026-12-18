@@ -28,6 +28,7 @@ TOOL_SCOPES: dict[str, str] = {
     "retrain_diagnoser": WRITE,
     "rollback_run": WRITE,
     "cancel_run": WRITE,
+    "register_run": WRITE,
     "get_run": READ,
     "list_runs": READ,
     "query_metrics": READ,
