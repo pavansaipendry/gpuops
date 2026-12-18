@@ -9,7 +9,7 @@ import math
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class RunStatus(StrEnum):
@@ -84,6 +84,36 @@ class FinetuneConfig(BaseModel):
     export_gguf: bool = Field(default=True, description="Convert the merged model to GGUF for Ollama.")
 
 
+EXTERNAL_BACKEND = "external"
+"""The `backend` of a run gpuops did not launch: it trains wherever its owner runs it and reports in."""
+
+
+class ExternalRunConfig(BaseModel):
+    """What gpuops knows about the hyperparameters of a run it did not launch.
+
+    Every field is optional because the reporter fills in what the framework exposes. Only these
+    numbers reach the diagnostician; the run's name never does.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    lr: float | None = Field(default=None, gt=0, description="Peak learning rate.")
+    batch_size: int | None = Field(default=None, ge=1, description="Global batch size, in examples.")
+    max_steps: int | None = Field(default=None, ge=1, description="Optimizer steps the run plans to take.")
+    grad_clip: float | None = Field(default=None, gt=0, description="Gradient norm clip, if any.")
+    weight_decay: float | None = Field(default=None, ge=0)
+    checkpoint_every: int | None = Field(default=None, ge=1, description="Steps between checkpoints.")
+    framework: str | None = Field(default=None, max_length=40, description="e.g. 'transformers', 'lightning'.")
+
+    def merged(self, other: ExternalRunConfig) -> ExternalRunConfig:
+        """This config with every field `other` sets taken from `other`."""
+        return self.model_copy(update=other.model_dump(exclude_none=True))
+
+    def for_diagnosis(self) -> dict[str, Any]:
+        """The hyperparameters the diagnostician reads, in the keys it was trained on."""
+        return self.model_dump(exclude_none=True, exclude={"framework"})
+
+
 class Run(BaseModel):
     id: str
     name: str
@@ -111,6 +141,20 @@ class Run(BaseModel):
     finetune: FinetuneConfig | None = Field(
         default=None, description="Set when the run retrains the diagnostician; `config` is unused then."
     )
+    external: ExternalRunConfig | None = Field(
+        default=None,
+        description="Set when the run trains outside gpuops and reports in; `config` is unused then.",
+    )
+
+
+class ExternalRun(BaseModel):
+    """A run registered for a training job that gpuops does not launch. Give the job these three values
+    (the `env` block is ready to export); the token lets it report to this run and nothing else."""
+
+    run: Run
+    ingest_url: str = Field(description="Where the job sends metrics, logs and status.")
+    ingest_token: str = Field(description="Bearer token for this run only. Treat it like a password.")
+    env: dict[str, str] = Field(description="GPUOPS_RUN_ID, GPUOPS_INGEST_URL and GPUOPS_INGEST_TOKEN.")
 
 
 class RunList(BaseModel):

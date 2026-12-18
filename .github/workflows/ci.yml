@@ -25,9 +25,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev,postgres,kubernetes,s3,modal]"
-      - run: ruff check src tests training
-      - run: ruff format --check src tests training
+      - run: pip install -e ".[dev,postgres,kubernetes,s3,modal]" -e ./reporter
+      - run: ruff check src tests training reporter
+      - run: ruff format --check src tests training reporter
       - run: pytest -q -m "not torch"
 
   e2e:
@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev]" -e "./reporter[transformers,lightning]"
       - run: pytest -q -m torch
 
   keycloak:

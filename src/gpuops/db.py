@@ -94,6 +94,16 @@ SCHEMA = [
         created_at REAL NOT NULL
     )
     """,
+    # Log lines of runs that train outside gpuops. Runs gpuops launches keep their logs in the backend.
+    """
+    CREATE TABLE IF NOT EXISTS run_logs (
+        run_id TEXT NOT NULL REFERENCES runs(id),
+        seq INTEGER NOT NULL,
+        line TEXT NOT NULL,
+        ts REAL NOT NULL,
+        PRIMARY KEY (run_id, seq)
+    )
+    """,
 ]
 
 # Columns added after a table first shipped. `migrate` adds whichever are missing, so an
@@ -108,6 +118,8 @@ ADDED_COLUMNS = [
     ("runs", "approved_usd", "REAL"),
     # Phase 4: a run that retrains the diagnostician carries its settings here (JSON).
     ("runs", "finetune", "TEXT"),
+    # A run that trains outside gpuops carries what it reported about its hyperparameters here (JSON).
+    ("runs", "external", "TEXT"),
 ]
 
 

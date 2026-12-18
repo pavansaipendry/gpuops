@@ -20,6 +20,7 @@ TOOLS = {
     "get_run",
     "list_runs",
     "cancel_run",
+    "register_run",
     "query_metrics",
     "detect_anomalies",
     "diagnose_run",

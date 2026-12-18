@@ -32,6 +32,8 @@ from .models import (
     Budget,
     CostEstimate,
     DetectionReport,
+    ExternalRun,
+    ExternalRunConfig,
     FaultSpec,
     FinetuneConfig,
     MetricsQuery,
@@ -62,6 +64,11 @@ gpuops runs and operates ML training jobs. Typical loop:
 Runs on a paid resource class cost money. Call estimate_cost first. A launch whose worst-case
 cost is above the approval threshold asks the user before it starts, and every launch must fit
 the caller's budget (get_budget). Each run is stopped at a time cap so it cannot overspend.
+A training job that gpuops did not launch can still be watched: register_run creates a run for it and
+returns an ingest URL and token. The job reports through the gpuops reporter (callbacks for Hugging Face
+Trainer and PyTorch Lightning, or plain Python), and get_run, query_metrics, detect_anomalies and
+diagnose_run then work on it. gpuops cannot restart such a run, so rollback_run refuses it; cancel_run
+asks the job to stop at its next report.
 retrain_diagnoser fine-tunes the model behind diagnose_run on a cloud GPU backend (Modal). It goes
 through the same estimate, approval, budget and time cap as any other launch; pass the same
 `finetune` settings to estimate_cost to see the price first.
@@ -340,6 +347,21 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         RUNS_STARTED.add(1, {"kind": "retrain", "resource_class": run.resource_class})
         return run
 
+    @mcp.tool(annotations=WRITES)
+    async def register_run(
+        name: Annotated[str, Field(description="A short human label for the run.", max_length=80)],
+        config: Annotated[
+            ExternalRunConfig | None,
+            Field(description="Hyperparameters, if you know them. The reporter fills in what the framework exposes."),
+        ] = None,
+    ) -> ExternalRun:
+        """Watch a training job that gpuops does not launch (your own machine, cluster or cloud). Returns a
+        run plus the ingest URL and token the job reports with; export the `env` block where the job runs
+        and add the gpuops reporter to the training code. Costs nothing: gpuops does not pay for the job."""
+        registered = await _call(service.register_external, name, config, caller=principal())
+        RUNS_STARTED.add(1, {"kind": "external", "resource_class": registered.run.resource_class})
+        return registered
+
     @mcp.tool(annotations=READ_ONLY)
     async def get_run(run_id: str) -> Run:
         """Current status of one run, refreshed from the backend, with its latest step and loss."""
@@ -355,7 +377,8 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def cancel_run(run_id: str) -> Run:
-        """Stop a queued or running run. The job gets SIGTERM and saves a checkpoint if it can."""
+        """Stop a queued or running run. The job gets SIGTERM and saves a checkpoint if it can. A run that
+        trains outside gpuops is marked cancelled and its reporter stops training at its next report."""
         return await _call(service.cancel, run_id, principal())
 
     @mcp.tool(annotations=READ_ONLY)
@@ -464,7 +487,7 @@ def build_server(app: App, token_verifier: TokenVerifier | None = None) -> MCPSe
         run = await _read(service.get, run_id, principal())
         return {
             "run_id": run.id,
-            "config": to_dict(run.config),
+            "config": to_dict(run.external) if run.external else to_dict(run.config),
             "fault": to_dict(run.fault) if run.fault else None,
             "parent_run_id": run.parent_run_id,
             "resume_checkpoint_id": run.resume_checkpoint_id,
