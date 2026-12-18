@@ -357,16 +357,17 @@ GPUOPS_DIAGNOSER=ollama gpuops serve
 
 The 8-bit GGUF takes about 14 seconds per diagnosis on a MacBook Air (p50 13.9 s) and about 2.3 seconds on one L4 GPU. That is fine for an agent looking into a failed run, and too slow to put in front of every metric update, which is why the deterministic detector raises the alarm and the model only explains it. A long local eval also runs a fanless laptop hot, so `evals run --batch 8 --pause 20` answers a few windows at a time and picks up where it stopped.
 
-**A date in the prompt cost 25 points.** The first local check scored 75% on 24 test windows, against 100% for the same fine-tune on Modal. Llama's chat template puts "Today Date" in the system turn, and the tokenizer fills in the real date when it builds a prompt, so the model trained on "17 Dec 2026". The Modelfile had Llama's default, "26 Jul 2024". `modal run training/modal_app.py::ollama_check --run-name <run>` runs the GGUF in Ollama on one L4 four ways on the same windows:
+**Holding the answer to the JSON schema cost 25 points.** The first local check scored 75% on 24 test windows, against 100% for the same fine-tune on Modal. `modal run training/modal_app.py::ollama_check --run-name <run>` runs the GGUF in Ollama on one L4 in several setups on the same windows:
 
 | Ollama setup | Accuracy | Macro-F1 | Valid JSON | Grounded |
 |---|---|---|---|---|
-| Modelfile with the 2024 date, answer held to the JSON schema | 0.75 | 0.649 | 1.0 | 1.0 |
-| Modelfile with the 2024 date, free text | 1.0 | 1.0 | 1.0 | 1.0 |
-| The exact prompt text training built, free text | 1.0 | 1.0 | 1.0 | 1.0 |
-| The exact prompt text training built, held to the schema | 1.0 | 1.0 | 1.0 | 1.0 |
+| Modelfile template, date 26 Jul 2024, answer held to the JSON schema | 0.75 | 0.649 | 1.0 | 1.0 |
+| Modelfile template, date 17 Dec 2026, answer held to the JSON schema | 0.75 | 0.649 | 1.0 | 1.0 |
+| Modelfile template, date 26 Jul 2024, free text | 1.0 | 1.0 | 1.0 | 1.0 |
+| The prompt the training tokenizer builds (date 18 Dec 2026), free text | 1.0 | 1.0 | 1.0 | 1.0 |
+| The prompt the training tokenizer builds (date 18 Dec 2026), held to the schema | 1.0 | 1.0 | 1.0 | 1.0 |
 
-The 6 misses were 5 LR spikes and bad shards called healthy, and one LR spike called a bad shard. Either change alone was harmless; together, the unfamiliar header and the grammar that holds the answer to the schema were enough to tip a 3B model toward its most common answer. The prompts were never cut off (the longest is 1,395 tokens against a 4,096 context). The Modelfile now carries the training date, and its header says to update it after a new training run. Retraining with a fixed date in the template would remove the trap altogether.
+The prompts match the training layout apart from the "Today Date" line that Llama's template stamps in the system turn, and none is cut off (the longest is 1,395 tokens against a 4,096 context). The 6 misses are the same windows every time: 5 LR spikes and bad shards called healthy, and one LR spike called a bad shard. Every free-text setup scores 100%, like the unconstrained eval on Modal, while the schema setups score 75% or 100% depending on the date line. So the model is close to the line on those windows, and with the grammar that holds the answer to the schema, a small change in the prompt tips it toward its most common answer. Matching the training date was the first guess, and it did not fix it. gpuops now asks Ollama for free text and checks the answer with pydantic instead, falling back to the rules if it is not valid JSON; the fine-tune wrote valid JSON on every window of every eval without the grammar. `OllamaDiagnoser(..., schema=True)` turns the grammar back on. `ollama_check --matrix` runs free text and schema across five dates to confirm the split.
 
 Or on Modal, scaled to zero when idle: `modal deploy training/modal_app.py` serves the latest exported model with Ollama on a T4 ($0.54 an hour while it runs). It stops 5 minutes after the last request and costs nothing while stopped; the first request after that waits a minute or two while it starts. The endpoint requires a Modal proxy token, so a stranger who finds the URL cannot spend your credit. Create one under Settings > Proxy Auth Tokens in Modal, then in your own shell:
 
@@ -412,7 +413,7 @@ Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifac
 - `tasks/update` accepts and ignores input, because a run never waits for input once it has started.
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
 - Kubernetes logs are read whole and then paged; fine for small jobs, to be replaced by archived logs in object storage.
-- The fine-tuned model is sensitive to the date line in its prompt (see "A date in the prompt cost 25 points"). The Modelfile has to carry the training run's date until training pins it.
+- Held to the JSON schema in Ollama, the fine-tune is unstable on a few close windows (see "Holding the answer to the JSON schema cost 25 points"), so gpuops asks for free text and validates it.
 - The diagnosis data is synthetic: six injected faults on tiny CPU models. Round 2 hides the easy tells, but its noise is still a model of a cluster, not a real one. The next test is real incident logs, such as BigScience's public BLOOM training logs and the notes the team kept on each loss spike and restart.
 
 ## Cost

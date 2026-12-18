@@ -7,12 +7,9 @@
 # date header it adds to the system turn, so the model sees exactly the prompt
 # layout it was trained on. If you trained a different base model, use its template.
 #
-# The "Today Date" line must be the date the training run built its prompts on.
-# Llama's tokenizer stamps the real date when it builds a prompt, so run
-# 20261217-174022-4xL4 trained on "17 Dec 2026". With Llama's default date here
-# (26 Jul 2024) and the answer held to the JSON schema, the same model scored 75%
-# on 24 test windows instead of 100% (training/modal_app.py::ollama_check).
-# After a new training run, set this to that run's date.
+# "Today Date" is the date run 20261217-174022-4xL4 built its training prompts on.
+# Matching it did not change the score; what mattered was Ollama's JSON-schema
+# format, which gpuops no longer sends (see gpuops.diagnose.ollama).
 # No <|begin_of_text|> here: llama.cpp adds the BOS token itself.
 
 FROM ./gpuops-diagnose-q8_0.gguf

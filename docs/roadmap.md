@@ -72,12 +72,12 @@ What changed from the plan while building it:
 - [x] Eval harness; rules, untuned 3B and fine-tuned 3B scored on test and the hard set
 - [ ] Diagnosis evals against Haiku and Sonnet (optional, up to $1.50)
 
-What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. On the first simulator the rules scored 100%, because every fault left an explicit signal, so the simulator was rebuilt (round 2) to hide those signals and add the noise of a real cluster. There the rules fall to 37% and the fine-tune reaches 98%. Round 2 trains on template answers; the DeepSeek rationales belong to round 1's windows. The fine-tune moved from a free Kaggle T4 to Modal so it could run data-parallel across several GPUs, which is closer to how real training is run and gives a scaling measurement to report. Serving it in Ollama turned up one trap: the model is sensitive to the date in the chat template's system header, so the Modelfile carries the training run's date, and the Phase 4 retrain should pin that date in training.
+What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. On the first simulator the rules scored 100%, because every fault left an explicit signal, so the simulator was rebuilt (round 2) to hide those signals and add the noise of a real cluster. There the rules fall to 37% and the fine-tune reaches 98%. Round 2 trains on template answers; the DeepSeek rationales belong to round 1's windows. The fine-tune moved from a free Kaggle T4 to Modal so it could run data-parallel across several GPUs, which is closer to how real training is run and gives a scaling measurement to report. Serving it in Ollama turned up one trap: held to the JSON schema by Ollama's grammar, the model flips a few close windows when the prompt changes even slightly (the date line in the system header was enough), so gpuops asks for free text and validates it with pydantic.
 
 ### Phase 4: Real GPU (week 7, about $2.40 of a $5 deposit)
 
 - [ ] Cloud GPU backend with checkpoint sync, instance TTL and auto-cancel
-- [ ] Retrain the diagnostician through gpuops itself, with a fixed date in the chat template so serving does not depend on the training day
+- [ ] Retrain the diagnostician through gpuops itself, with a fixed date in the chat template so the prompt never changes with the day
 - [ ] One hour of vLLM serving benchmark
 
 Nothing is rented before this phase, and only once the Phase 2 budget guard exists.

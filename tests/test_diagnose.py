@@ -164,8 +164,22 @@ def test_ollama_answer_is_validated():
 
     d = _ollama(handler).diagnose(make_input("oom"))
     assert d.failure_class == "oom"
-    assert seen["format"] == diagnosis_json_schema()
+    assert "format" not in seen  # free text by default, see gpuops.diagnose.ollama
     assert seen["options"]["temperature"] == 0
+
+
+def test_ollama_schema_is_opt_in():
+    answer = template(make_input("oom"), "oom", ONSET).model_dump_json()
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": answer}})
+
+    OllamaDiagnoser("m", "http://ollama", transport=httpx.MockTransport(handler), schema=True).diagnose(
+        make_input("oom")
+    )
+    assert seen["format"] == diagnosis_json_schema()
 
 
 @pytest.mark.parametrize(

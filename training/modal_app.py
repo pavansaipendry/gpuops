@@ -382,6 +382,14 @@ OLLAMA_CHECK_VARIANTS = {
     "trained-prompt": "the exact prompt text the training tokenizer builds, free text",
     "trained-prompt+schema": "the exact prompt text the training tokenizer builds, held to the schema",
 }
+# Plus "raw@<date>" and "raw+schema@<date>": the Modelfile's prompt text with another date in the
+# system header, sent raw. --matrix runs both over these dates, to tell date from schema.
+MATRIX_DATES = ["26 Jul 2024", "1 Jan 2026", "17 Dec 2026", "18 Dec 2026", "19 Dec 2026"]
+
+
+def _check_setup_ok(name: str) -> bool:
+    base, _, date = name.partition("@")
+    return name in OLLAMA_CHECK_VARIANTS or (base in ("raw", "raw+schema") and bool(date.strip()))
 
 
 def _modelfile_date(modelfile: str) -> str:
@@ -402,9 +410,9 @@ def _ollama_template_text(system: str, user: str, date: str) -> str:
     )
 
 
-@app.function(image=check_image, gpu="L4:1", cpu=4, memory=16384, volumes={VOL: volume}, timeout=30 * 60)
+@app.function(image=check_image, gpu="L4:1", cpu=4, memory=16384, volumes={VOL: volume}, timeout=45 * 60)
 def ollama_check_run(run_name: str, ids: list[str], setups: list[str] | None = None) -> dict:
-    """Run the exported GGUF in Ollama four ways on the given test windows, to find why it scores lower."""
+    """Run the exported GGUF in Ollama in several prompt setups on the given windows, to see why it scores lower."""
     import urllib.request
 
     import httpx
@@ -469,12 +477,16 @@ def ollama_check_run(run_name: str, ids: list[str], setups: list[str] | None = N
             user = render(DiagnosisInput.model_validate(r["input"]))
             m = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
             body: dict = {"model": "gd", "stream": False, "options": opts}
-            if variant.endswith("+schema"):
+            if "+schema" in variant:
                 body["format"] = diagnosis_json_schema()
             t0 = time.perf_counter()
             if variant.startswith("chat"):
                 resp = http.post("/api/chat", json={**body, "messages": m}).json()
                 text = resp.get("message", {}).get("content", "")
+            elif variant.startswith("raw"):
+                prompt = _ollama_template_text(SYSTEM_PROMPT, user, variant.partition("@")[2].strip())
+                resp = http.post("/api/generate", json={**body, "prompt": prompt, "raw": True}).json()
+                text = resp.get("response", "")
             else:
                 prompt = tok.apply_chat_template(m, add_generation_prompt=True, tokenize=False)
                 prompt = prompt.removeprefix(tok.bos_token)  # llama.cpp adds BOS itself
@@ -675,8 +687,8 @@ def evaluate(run_name: str, gpus: int = 4, gpu: str = "L4", timeout_min: int = 6
 
 
 @app.local_entrypoint()
-def ollama_check(run_name: str, setups: str = "", yes: bool = False):
-    """Why does the GGUF in Ollama score lower than the same model on Modal? Four prompt setups, one L4."""
+def ollama_check(run_name: str, setups: str = "", matrix: bool = False, yes: bool = False):
+    """Why does the GGUF in Ollama score lower than the same model on Modal? Prompt setups side by side, one L4."""
     sys.path.insert(0, str(REPO / "src"))
     from gpuops.diagnose.evals import test_rows
 
@@ -687,18 +699,29 @@ def ollama_check(run_name: str, setups: str = "", yes: bool = False):
     else:
         ids = [r["id"] for r in test_rows(REPO / "data" / "diagnosis", "test", 40)]
         where = "an even sample of 40 test windows"
-    chosen = [x for x in setups.split(",") if x] or list(OLLAMA_CHECK_VARIANTS)
-    unknown = [x for x in chosen if x not in OLLAMA_CHECK_VARIANTS]
+    chosen = [x.strip() for x in setups.split(",") if x.strip()]
+    if matrix:
+        chosen += [f"{base}@{d}" for d in MATRIX_DATES for base in ("raw", "raw+schema")]
+    chosen = chosen or list(OLLAMA_CHECK_VARIANTS)
+    unknown = [x for x in chosen if not _check_setup_ok(x)]
     if unknown:
-        raise SystemExit(f"unknown setup {', '.join(unknown)}; pick from {', '.join(OLLAMA_CHECK_VARIANTS)}")
+        raise SystemExit(
+            f"unknown setup {', '.join(unknown)}; pick from {', '.join(OLLAMA_CHECK_VARIANTS)}, "
+            "raw@<date> or raw+schema@<date>"
+        )
     rate = _rate_per_s("L4", 1, 4, 16)
-    expected_min = 6 + len(ids) * len(chosen) * 6 / 60
+    expected_min = 6 + len(ids) * len(chosen) * 3 / 60
     print(f"\nollama check for {run_name}: the GGUF in Ollama on 1 x L4, {len(chosen)} setups x {where}")
     for name in chosen:
-        print(f"  {name}: {OLLAMA_CHECK_VARIANTS[name]}")
+        base, _, date = name.partition("@")
+        what = OLLAMA_CHECK_VARIANTS.get(name) or (
+            f"the Modelfile's prompt with Today Date {date.strip()}, sent raw"
+            + (", held to the schema" if "+schema" in base else ", free text")
+        )
+        print(f"  {name}: {what}")
     print(f"rough estimate: {expected_min:.0f} minutes, about ${rate * expected_min * 60:.2f}")
-    print(f"most it can cost: ${rate * 30 * 60:.2f} (hard timeout of 30 minutes)")
-    flag = f" --setups {','.join(chosen)}" if setups else ""
+    print(f"most it can cost: ${rate * 45 * 60:.2f} (hard timeout of 45 minutes)")
+    flag = (f" --setups '{setups}'" if setups else "") + (" --matrix" if matrix else "")
     if not _confirm(yes, f"training/modal_app.py::ollama_check --run-name {run_name}{flag}"):
         return
     print(f"logs: `modal app logs {app.app_id} -f`", flush=True)

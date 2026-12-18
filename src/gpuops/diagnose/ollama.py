@@ -1,8 +1,10 @@
 """The fine-tuned diagnostician, served by Ollama.
 
-Ollama's structured outputs constrain decoding to the Diagnosis JSON schema,
-and pydantic checks the parts a schema cannot (ranges, non-empty evidence).
-Anything that goes wrong raises DiagnoserError so the caller can fall back.
+The model answers in free text and pydantic checks the answer against the
+Diagnosis model. Ollama's JSON-schema `format` is off by default: with it on,
+the fine-tune called 6 of 24 test windows wrong that it gets right without it
+(training/modal_app.py::ollama_check), and the fine-tune writes valid JSON on
+its own. Anything that goes wrong raises DiagnoserError so the caller can fall back.
 """
 
 from __future__ import annotations
@@ -47,24 +49,27 @@ class OllamaDiagnoser:
         num_ctx: int = 4096,
         transport: httpx.BaseTransport | None = None,
         headers: dict[str, str] | None = None,
+        schema: bool = False,
     ) -> None:
         self.model = model
         self.name = f"ollama:{model}"
         self.base_url = base_url.rstrip("/")
         self.num_ctx = num_ctx
+        self.schema = schema
         self._http = httpx.Client(timeout=timeout, transport=transport, headers=headers or {})
 
     def diagnose(self, inp: DiagnosisInput) -> Diagnosis:
-        body = {
+        body: dict = {
             "model": self.model,
             "stream": False,
-            "format": diagnosis_json_schema(),
             "options": {"temperature": 0, "num_ctx": self.num_ctx},
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": render(inp)},
             ],
         }
+        if self.schema:
+            body["format"] = diagnosis_json_schema()
         try:
             resp = self._http.post(f"{self.base_url}/api/chat", json=body)
         except httpx.HTTPError as exc:
