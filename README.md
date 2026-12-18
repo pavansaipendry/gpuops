@@ -21,7 +21,7 @@ The end goal: the diagnosis model in step 4 is trained by gpuops itself, through
 | 0. Skeleton | MCP server on stdio, Postgres, checkpoint store, tiny GPT job, launch / get / list / cancel | Done |
 | 1. See and recover | Metric ingest, log and metric resources with cursors, `subscriptions/listen`, checkpoints with lineage, fault injector, deterministic detector, `rollback_run` | Done, except multi-pod `gloo` runs and the hung-rank fault |
 | 2. Real infra | Sign-in with OAuth scopes, budget ledger, `estimate_cost`, single-use spend approval via MRTR, time caps, tasks extension, per-team Kueue queues | Done, except a live Kueue check and a load-balanced 2-replica deploy |
-| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Built and baseline scored. The paid teacher run and the GPU fine-tune are yours to start (see below) |
+| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Done. A 3B fine-tune scores 0.98 on test and 0.91 on a harder held-out set, against 0.37 and 0.22 for hand-written rules. Hosted Haiku and Sonnet baselines not run |
 | 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel | Planned |
 | 5. Prove it | Agent scenarios, traces and dashboards, numbers in this README | Planned |
 
@@ -38,19 +38,19 @@ What Phase 2 proves, in `tests/test_budget.py`, `tests/test_mcp_auth.py`, `tests
 - Tokens from a real Keycloak decide what each user sees: a read-only token never even lists `launch_run`, Keycloak only grants `gpu:spend` to users with the role, and one user's runs are invisible to another.
 - A client that declares the tasks extension gets `launch_run` back as a task it can poll and cancel, and other users cannot read it.
 
-What Phase 3 has so far, in `src/gpuops/diagnose/` and `tests/test_diagnose.py`:
+What Phase 3 proves, in `src/gpuops/diagnose/`, `training/` and `tests/test_diagnose.py`:
 
-- 300 real runs of the tiny GPT job, each with a randomized config and one of six injected faults (or none), cut into 1,983 windows a monitor would actually see: mid-run, at the end, and just as a job dies. Labels come from the fault injector, never from a model, and a window only counts as faulty once the fault is visible in it. Train, val and test are split by run, so no run leaks across splits.
-- `diagnose_run` names the failure class, the step it started, evidence quoted from the run's own numbers, and one action. It is served by the rules today, or by the fine-tuned model on Ollama with `GPUOPS_DIAGNOSER=ollama`. If the model is down, returns invalid JSON, pairs a class with the wrong action, or cites a number that is not in the run, the rules answer instead and the reply says why.
-- The rules score 100% class accuracy and 93.6% onset accuracy on the 197 held-out test windows. That is the bar the 3B model has to meet, and an honest warning: on clean synthetic faults, rules are hard to beat. The model's job is to match them while writing explanations, and to cope with runs messier than these.
+- 298 real runs of the tiny GPT job, each with a randomized config, everyday noise (checkpoint syncs, hiccups, messy batches) and one of six injected faults or none, cut into 2,094 windows a monitor would actually see. Faults show only in the numbers: no learning-rate column, no log line that names the problem. Labels come from the fault injector, never from a model, and train, val and test are split by run.
+- A rank-16 QLoRA fine-tune of Llama 3.2 3B Instruct, trained data-parallel on 4 x L4 GPUs on Modal in 18.7 minutes (3.7 times as fast as one GPU), exported to GGUF and served by Ollama on a laptop or scaled to zero on Modal.
+- `diagnose_run` names the failure class, the step it started, evidence quoted from the run's own numbers, and one action. It uses the fine-tuned model with `GPUOPS_DIAGNOSER=ollama`, and falls back to the rules if the model is down, returns invalid JSON, pairs a class with the wrong action, or cites a number that is not in the run.
 
-| Diagnoser | Test windows | Valid JSON | Class accuracy | Macro-F1 | Right action | Onset within 5% | Evidence grounded | Cost |
-|---|---|---|---|---|---|---|---|---|
-| Rules | 197 | 100% | 100% | 1.000 | 100% | 93.6% | 100% | free |
-| Llama 3.2 3B, base | | | | | | | | not run yet |
-| Llama 3.2 3B, fine-tuned | | | | | | | | not run yet |
-| Claude Haiku 5.5 | | | | | | | | not run yet |
-| Claude Sonnet 5.5 | | | | | | | | not run yet |
+| Diagnoser | Test (215 windows) | Hard held-out set (747 windows) | Onset on the hard set |
+|---|---|---|---|
+| Hand-written rules | 0.372 | 0.216 | 0.531 |
+| Llama 3.2 3B, untuned | 0.828 | 0.732 | 0.375 |
+| Llama 3.2 3B, fine-tuned | 0.977 | 0.914 | 0.743 |
+
+Accuracy is the share of windows given the right failure class. Full tables, the round 1 result that was too easy, and how the hard set differs are in [Training the diagnostician](#training-the-diagnostician).
 
 ## Quickstart
 
@@ -355,7 +355,18 @@ ollama create gpuops-diagnose -f deploy/ollama/Modelfile
 GPUOPS_DIAGNOSER=ollama gpuops serve
 ```
 
-On a MacBook Air (CPU and integrated GPU, the 8-bit GGUF) one diagnosis takes about 14 seconds (p50 13.9 s, p95 15.3 s over 30 windows), with valid, grounded JSON on every answer. That is fine for an agent looking into a failed run, and too slow to put in front of every metric update, which is why the deterministic detector raises the alarm and the model only explains it.
+The 8-bit GGUF takes about 14 seconds per diagnosis on a MacBook Air (p50 13.9 s) and about 2.3 seconds on one L4 GPU. That is fine for an agent looking into a failed run, and too slow to put in front of every metric update, which is why the deterministic detector raises the alarm and the model only explains it. A long local eval also runs a fanless laptop hot, so `evals run --batch 8 --pause 20` answers a few windows at a time and picks up where it stopped.
+
+**A date in the prompt cost 25 points.** The first local check scored 75% on 24 test windows, against 100% for the same fine-tune on Modal. Llama's chat template puts "Today Date" in the system turn, and the tokenizer fills in the real date when it builds a prompt, so the model trained on "17 Dec 2026". The Modelfile had Llama's default, "26 Jul 2024". `modal run training/modal_app.py::ollama_check --run-name <run>` runs the GGUF in Ollama on one L4 four ways on the same windows:
+
+| Ollama setup | Accuracy | Macro-F1 | Valid JSON | Grounded |
+|---|---|---|---|---|
+| Modelfile with the 2024 date, answer held to the JSON schema | 0.75 | 0.649 | 1.0 | 1.0 |
+| Modelfile with the 2024 date, free text | 1.0 | 1.0 | 1.0 | 1.0 |
+| The exact prompt text training built, free text | 1.0 | 1.0 | 1.0 | 1.0 |
+| The exact prompt text training built, held to the schema | 1.0 | 1.0 | 1.0 | 1.0 |
+
+The 6 misses were 5 LR spikes and bad shards called healthy, and one LR spike called a bad shard. Either change alone was harmless; together, the unfamiliar header and the grammar that holds the answer to the schema were enough to tip a 3B model toward its most common answer. The prompts were never cut off (the longest is 1,395 tokens against a 4,096 context). The Modelfile now carries the training date, and its header says to update it after a new training run. Retraining with a fixed date in the template would remove the trap altogether.
 
 Or on Modal, scaled to zero when idle: `modal deploy training/modal_app.py` serves the latest exported model with Ollama on a T4 ($0.54 an hour while it runs). It stops 5 minutes after the last request and costs nothing while stopped; the first request after that waits a minute or two while it starts. The endpoint requires a Modal proxy token, so a stranger who finds the URL cannot spend your credit. Create one under Settings > Proxy Auth Tokens in Modal, then in your own shell:
 
@@ -401,6 +412,7 @@ Job pods need a shared checkpoint store, so use `make up` and an `s3://` artifac
 - `tasks/update` accepts and ignores input, because a run never waits for input once it has started.
 - Multi-pod `gloo` runs and the hung-rank fault are not built yet.
 - Kubernetes logs are read whole and then paged; fine for small jobs, to be replaced by archived logs in object storage.
+- The fine-tuned model is sensitive to the date line in its prompt (see "A date in the prompt cost 25 points"). The Modelfile has to carry the training run's date until training pins it.
 - The diagnosis data is synthetic: six injected faults on tiny CPU models. Round 2 hides the easy tells, but its noise is still a model of a cluster, not a real one. The next test is real incident logs, such as BigScience's public BLOOM training logs and the notes the team kept on each loss spike and restart.
 
 ## Cost

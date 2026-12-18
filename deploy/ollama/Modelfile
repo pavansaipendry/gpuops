@@ -6,6 +6,13 @@
 # The template follows Llama 3.2's own chat template, including the
 # date header it adds to the system turn, so the model sees exactly the prompt
 # layout it was trained on. If you trained a different base model, use its template.
+#
+# The "Today Date" line must be the date the training run built its prompts on.
+# Llama's tokenizer stamps the real date when it builds a prompt, so run
+# 20261217-174022-4xL4 trained on "17 Dec 2026". With Llama's default date here
+# (26 Jul 2024) and the answer held to the JSON schema, the same model scored 75%
+# on 24 test windows instead of 100% (training/modal_app.py::ollama_check).
+# After a new training run, set this to that run's date.
 # No <|begin_of_text|> here: llama.cpp adds the BOS token itself.
 
 FROM ./gpuops-diagnose-q8_0.gguf
@@ -13,7 +20,7 @@ FROM ./gpuops-diagnose-q8_0.gguf
 TEMPLATE """{{- range .Messages }}<|start_header_id|>{{ .Role }}<|end_header_id|>
 
 {{ if eq .Role "system" }}Cutting Knowledge Date: December 2023
-Today Date: 26 Jul 2024
+Today Date: 17 Dec 2026
 
 {{ end }}{{ .Content }}<|eot_id|>{{ end }}<|start_header_id|>assistant<|end_header_id|>
 

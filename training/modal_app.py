@@ -377,16 +377,24 @@ def serve() -> None:
 
 
 OLLAMA_CHECK_VARIANTS = {
-    "chat+schema": "the Modelfile's template, the answer held to the JSON schema (what gpuops serve does)",
+    "chat+schema": "deploy/ollama/Modelfile as committed, the answer held to the JSON schema (what gpuops serve does)",
     "chat": "the Modelfile's template, free text",
     "trained-prompt": "the exact prompt text the training tokenizer builds, free text",
     "trained-prompt+schema": "the exact prompt text the training tokenizer builds, held to the schema",
 }
 
 
-def _ollama_template_text(system: str, user: str) -> str:
+def _modelfile_date(modelfile: str) -> str:
+    """The "Today Date" the Modelfile's template puts in the system turn."""
+    for line in modelfile.splitlines():
+        if line.startswith("Today Date: "):
+            return line.removeprefix("Today Date: ").strip()
+    raise ValueError("the Modelfile's template has no Today Date line")
+
+
+def _ollama_template_text(system: str, user: str, date: str) -> str:
     """What deploy/ollama/Modelfile's TEMPLATE renders for one system + user turn (llama.cpp adds BOS)."""
-    head = "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n"
+    head = f"Cutting Knowledge Date: December 2023\nToday Date: {date}\n\n"
     return (
         f"<|start_header_id|>system<|end_header_id|>\n\n{head}{system}<|eot_id|>"
         f"<|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|>"
@@ -395,7 +403,7 @@ def _ollama_template_text(system: str, user: str) -> str:
 
 
 @app.function(image=check_image, gpu="L4:1", cpu=4, memory=16384, volumes={VOL: volume}, timeout=30 * 60)
-def ollama_check_run(run_name: str, ids: list[str]) -> dict:
+def ollama_check_run(run_name: str, ids: list[str], setups: list[str] | None = None) -> dict:
     """Run the exported GGUF in Ollama four ways on the given test windows, to find why it scores lower."""
     import urllib.request
 
@@ -433,7 +441,8 @@ def ollama_check_run(run_name: str, ids: list[str]) -> dict:
     sample_user = render(DiagnosisInput.model_validate(rows[0]["input"]))
     msgs = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": sample_user}]
     trained = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
-    ours = tok.bos_token + _ollama_template_text(SYSTEM_PROMPT, sample_user)
+    date = _modelfile_date(Path("/root/Modelfile").read_text())
+    ours = tok.bos_token + _ollama_template_text(SYSTEM_PROMPT, sample_user, date)
     at = next((i for i, (a, b) in enumerate(zip(trained, ours, strict=False)) if a != b), min(len(trained), len(ours)))
     diff = {
         "identical": trained == ours,
@@ -454,7 +463,7 @@ def ollama_check_run(run_name: str, ids: list[str]) -> dict:
     http = httpx.Client(base_url="http://127.0.0.1:11434", timeout=300)
     opts = {"temperature": 0, "num_ctx": 4096, "num_predict": 512}
     out: dict[str, dict] = {}
-    for variant in OLLAMA_CHECK_VARIANTS:
+    for variant in setups or list(OLLAMA_CHECK_VARIANTS):
         preds, seen_tokens = [], []
         for r in rows:
             user = render(DiagnosisInput.model_validate(r["input"]))
@@ -666,7 +675,7 @@ def evaluate(run_name: str, gpus: int = 4, gpu: str = "L4", timeout_min: int = 6
 
 
 @app.local_entrypoint()
-def ollama_check(run_name: str, yes: bool = False):
+def ollama_check(run_name: str, setups: str = "", yes: bool = False):
     """Why does the GGUF in Ollama score lower than the same model on Modal? Four prompt setups, one L4."""
     sys.path.insert(0, str(REPO / "src"))
     from gpuops.diagnose.evals import test_rows
@@ -678,17 +687,22 @@ def ollama_check(run_name: str, yes: bool = False):
     else:
         ids = [r["id"] for r in test_rows(REPO / "data" / "diagnosis", "test", 40)]
         where = "an even sample of 40 test windows"
+    chosen = [x for x in setups.split(",") if x] or list(OLLAMA_CHECK_VARIANTS)
+    unknown = [x for x in chosen if x not in OLLAMA_CHECK_VARIANTS]
+    if unknown:
+        raise SystemExit(f"unknown setup {', '.join(unknown)}; pick from {', '.join(OLLAMA_CHECK_VARIANTS)}")
     rate = _rate_per_s("L4", 1, 4, 16)
-    expected_min = 6 + len(ids) * len(OLLAMA_CHECK_VARIANTS) * 6 / 60
-    print(f"\nollama check for {run_name}: the GGUF in Ollama on 1 x L4, {len(OLLAMA_CHECK_VARIANTS)} setups x {where}")
-    for name, what in OLLAMA_CHECK_VARIANTS.items():
-        print(f"  {name}: {what}")
+    expected_min = 6 + len(ids) * len(chosen) * 6 / 60
+    print(f"\nollama check for {run_name}: the GGUF in Ollama on 1 x L4, {len(chosen)} setups x {where}")
+    for name in chosen:
+        print(f"  {name}: {OLLAMA_CHECK_VARIANTS[name]}")
     print(f"rough estimate: {expected_min:.0f} minutes, about ${rate * expected_min * 60:.2f}")
     print(f"most it can cost: ${rate * 30 * 60:.2f} (hard timeout of 30 minutes)")
-    if not _confirm(yes, f"training/modal_app.py::ollama_check --run-name {run_name}"):
+    flag = f" --setups {','.join(chosen)}" if setups else ""
+    if not _confirm(yes, f"training/modal_app.py::ollama_check --run-name {run_name}{flag}"):
         return
     print(f"logs: `modal app logs {app.app_id} -f`", flush=True)
-    result = ollama_check_run.remote(run_name, ids)
+    result = ollama_check_run.remote(run_name, ids, chosen)
     results = REPO / "training" / "results"
     results.mkdir(exist_ok=True)
     path = results / f"{run_name}.ollama-check.json"

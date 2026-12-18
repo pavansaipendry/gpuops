@@ -62,22 +62,22 @@ What changed from the plan while building it:
 
 ### Phase 3: Train the diagnostician (weeks 5 to 6, about $5 of API credit and $4 of Modal credit)
 
-- [x] About 300 fault-injected runs, about 2,000 labelled windows (300 runs, 1,983 windows)
+- [x] About 300 fault-injected runs, about 2,000 labelled windows (round 2: 298 runs, 2,094 windows, plus a 747-window hard set)
 - [x] Teacher rationales through the Claude batch API or DeepSeek: the script, with a hard spend cap and resume
-- [ ] Teacher run itself (paid, with your own DeepSeek or Anthropic key)
+- [x] Teacher run itself (DeepSeek, $3.37, on the round 1 data)
 - [x] QLoRA training script, data-parallel with torchrun DDP; Modal app with hard timeouts and cost estimates; sharded eval; GGUF export; Ollama Modelfile; scale-to-zero Modal endpoint
-- [ ] Scaling bench on 1, 2 and 4 GPUs, and the fine-tune run on Modal
-- [ ] `ollama create`, locally or on Modal
+- [x] Scaling bench on 1, 2 and 4 L4 GPUs (3.7 times as fast on 4), and the fine-tune run on Modal (18.7 minutes of training)
+- [x] `ollama create`, locally and on Modal
 - [x] `diagnose_run`, with the rules as fallback
-- [x] Eval harness; rules baseline scored (100% class accuracy, 93.6% onset)
-- [ ] Diagnosis evals against base 3B, the fine-tuned 3B, Haiku and Sonnet
+- [x] Eval harness; rules, untuned 3B and fine-tuned 3B scored on test and the hard set
+- [ ] Diagnosis evals against Haiku and Sonnet (optional, up to $1.50)
 
-What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. The rules diagnoser turned out to be perfect on this test set, which says more about how clean synthetic faults are than about the rules. Phase 5's scenarios should include messier failures, where a model has room to beat them. The fine-tune moved from a free Kaggle T4 to Modal so it can run data-parallel across several GPUs, which is closer to how real training is run and gives a scaling measurement to report.
+What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. On the first simulator the rules scored 100%, because every fault left an explicit signal, so the simulator was rebuilt (round 2) to hide those signals and add the noise of a real cluster. There the rules fall to 37% and the fine-tune reaches 98%. Round 2 trains on template answers; the DeepSeek rationales belong to round 1's windows. The fine-tune moved from a free Kaggle T4 to Modal so it could run data-parallel across several GPUs, which is closer to how real training is run and gives a scaling measurement to report. Serving it in Ollama turned up one trap: the model is sensitive to the date in the chat template's system header, so the Modelfile carries the training run's date, and the Phase 4 retrain should pin that date in training.
 
 ### Phase 4: Real GPU (week 7, about $2.40 of a $5 deposit)
 
 - [ ] Cloud GPU backend with checkpoint sync, instance TTL and auto-cancel
-- [ ] Retrain the diagnostician through gpuops itself
+- [ ] Retrain the diagnostician through gpuops itself, with a fixed date in the chat template so serving does not depend on the training day
 - [ ] One hour of vLLM serving benchmark
 
 Nothing is rented before this phase, and only once the Phase 2 budget guard exists.
