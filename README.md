@@ -21,7 +21,7 @@ The end goal: the diagnosis model in step 4 is trained by gpuops itself, through
 | 0. Skeleton | MCP server on stdio, Postgres, checkpoint store, tiny GPT job, launch / get / list / cancel | Done |
 | 1. See and recover | Metric ingest, log and metric resources with cursors, `subscriptions/listen`, checkpoints with lineage, fault injector, deterministic detector, `rollback_run` | Done, except multi-pod `gloo` runs and the hung-rank fault |
 | 2. Real infra | Sign-in with OAuth scopes, budget ledger, `estimate_cost`, single-use spend approval via MRTR, time caps, tasks extension, per-team Kueue queues | Done, except a live Kueue check and a load-balanced 2-replica deploy |
-| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Done. A 3B fine-tune scores 0.98 on test and 0.91 on a harder held-out set, against 0.37 and 0.22 for hand-written rules. Hosted Haiku and Sonnet baselines not run |
+| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Built. The model scores were inflated by a label leak in the prompts, found on December 18 and fixed in the data; the fine-tune and model evals are being rerun. Hand-written rules: 0.37 on test, 0.22 on a harder held-out set. Hosted Haiku and Sonnet baselines not run |
 | 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel, diagnoser retrained through gpuops' own tools | Built and tested against a stand-in for Modal; the first real retrain is one command away. vLLM serving benchmark not done |
 | 5. Prove it | Agent scenarios, traces and dashboards, numbers in this README | In progress. 40 agent scenarios, OpenTelemetry traces and a Grafana dashboard, and a two-replica deploy behind a load balancer are done; the model-driven agent run and the demo video are not |
 
@@ -50,6 +50,8 @@ What Phase 3 proves, in `src/gpuops/diagnose/`, `training/` and `tests/test_diag
 | Llama 3.2 3B, untuned | 0.828 | 0.732 | 0.375 |
 | Llama 3.2 3B, fine-tuned | 0.977 | 0.914 | 0.743 |
 | Same fine-tune, served by Ollama (8-bit) | 0.981 | 0.926 | 0.742 |
+
+**These model scores are not valid.** On December 18 the miss list showed that every prompt began with the generator's name for the run, such as `ds-lr_spike-006`, and the name says which fault was injected. An injected OOM's traceback also ran through `faults.py`. So the models could read the label off the first line. The tell: on the hard set, all 25 false alarms came from runs that fail later, in windows that end before the fault starts, while the 216 windows from healthy runs drew none. The data now gives each run a neutral name and drops the injector's traceback frames, a test checks that no input names a fault, and the fine-tune and model evals are being rerun. The rules never read the name, and their scores are unchanged on the fixed data.
 
 Accuracy is the share of windows given the right failure class. Full tables, the round 1 result that was too easy, and how the hard set differs are in [Training the diagnostician](#training-the-diagnostician).
 
@@ -334,10 +336,12 @@ The model's input gained one section, "Outlier steps", which lists every slow st
 | Rules | hard (747) | 0.216 | 0.497 | 1.0 | 0.531 | 1.0 |
 | Llama 3.2 3B, untuned | test (215) | 0.828 | 0.813 | 0.995 | 0.669 | 0.907 |
 | Llama 3.2 3B, untuned | hard (747) | 0.732 | 0.759 | 0.997 | 0.375 | 0.933 |
-| Fine-tuned, 4 x L4 | test (215) | 0.977 | 0.985 | 1.0 | | |
+| Fine-tuned, 4 x L4 | test (215) | 0.977 | 0.985 | 1.0 | 0.976 | 0.981 |
 | Fine-tuned, 4 x L4 | hard (747) | 0.914 | 0.947 | 1.0 | 0.743 | 0.987 |
 | Fine-tuned, served by Ollama (8-bit GGUF) | test (215) | 0.981 | 0.988 | 1.0 | 0.976 | 0.977 |
 | Fine-tuned, served by Ollama (8-bit GGUF) | hard (747) | 0.926 | 0.955 | 1.0 | 0.742 | 0.987 |
+
+The untuned and fine-tuned rows above were scored on prompts that leaked the label through the run's name (see the note under the first table), so they overstate both models; they stay here until the rerun replaces them.
 
 This time the benchmark has room in it. The rules get about a third of the test windows right. The untuned 3B model reading the same outlier lines does much better (0.83), but it is weaker at pinning the step where the fault started and cites numbers that aren't in its input about one answer in ten. Fine-tuning on 1,663 windows takes test accuracy to 0.98, and on the hard set, which differs from training in model shape, noise and fault ranges, it holds at 0.91 with the onset step right three times out of four, against 0.38 for the base model. Run `20261217-174022-4xL4`, trained in 18.7 minutes on 4 x L4.
 
@@ -348,6 +352,7 @@ The rules now mistake almost every harmless slow step for a stall and every LR s
 How the round 2 score is checked:
 
 - **No leakage between splits.** Splits are by run, stratified by fault kind, as in round 1.
+- **No label in the input.** The model sees each run under a neutral name (`run-` and 8 hex digits) and no traceback frame from the fault injector; `test_model_input_never_names_the_injected_fault` scans every committed window for the run's real name and the fault words. This check was added after the leak above.
 - **A hard held-out set** (`data/diagnosis/hard/`, 98 runs, 747 windows, never trained on): a deeper model with a different width, context, batch and run length than any training run; more noise (checkpoint syncs of 0.4 to 2 s, more hiccups and messy batches); faults outside the training ranges (LR spikes that land either below or far above the training range, 2-step bad shards that corrupt under 60% of each batch, single stalls shorter than any in training, and runs of 6 to 8 mildly slow steps); and healthy runs at a higher learning rate with no clipping. Rebuild it for free with `python -m gpuops.diagnose.dataset generate --hard --seed 23 --out data/diagnosis/hard` and `windows --hard`.
 - **The untuned base model** on the same prompts, to show what fine-tuning bought. Every model's answer is parsed the same way, forgiving a Markdown fence around the JSON, so the base model doesn't lose on wrapping alone.
 

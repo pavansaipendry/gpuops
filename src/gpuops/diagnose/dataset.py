@@ -332,6 +332,30 @@ def split_for(run_id: str, kind: str | None, by_kind: dict[str | None, list[str]
     return "test" if rank < n_test else "val" if rank < n_test + n_val else "train"
 
 
+def public_run_id(run_id: str) -> str:
+    """The name the model sees for a run. The generator's own names ("ds-lr_spike-006")
+    say which fault was injected, so they never reach the model's input."""
+    return "run-" + hashlib.sha256(run_id.encode()).hexdigest()[:8]
+
+
+def scrub_logs(logs: Iterable[str], run_id: str) -> list[str]:
+    """What a real job's log would show: the run under its public name, and no traceback
+    frames from the fault injector (a real OOM comes from the framework, not faults.py)."""
+    lines, alias, out, i = list(logs), public_run_id(run_id), [], 0
+    while i < len(lines):
+        line = lines[i]
+        if line.lstrip().startswith('File "'):
+            j = i + 1  # the frame's code lines, including the ^^^ markers
+            while j < len(lines) and lines[j].startswith("    ") and not lines[j].lstrip().startswith('File "'):
+                j += 1
+            if "faults.py" in line or any("self.fault." in c for c in lines[i + 1 : j]):
+                i = j
+                continue
+        out.append(line.replace(run_id, alias))
+        i += 1
+    return out
+
+
 def build_windows(
     runs: Iterable[dict[str, Any]], *, seed: int = 11, split: str | None = None
 ) -> Iterator[dict[str, Any]]:
@@ -372,12 +396,12 @@ def build_windows(
             )
             cls = FAULT_TO_CLASS[kind] if (kind and visible) else "healthy"
             inp = build_input(
-                run_id=rec["run_id"],
+                run_id=public_run_id(rec["run_id"]),
                 status=status,
                 exit_code=code,
                 config=rec["config"],
                 metrics=metrics,
-                logs=logs,
+                logs=scrub_logs(logs, rec["run_id"]),
                 until_step=end,
             )
             yield {

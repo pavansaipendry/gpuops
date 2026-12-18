@@ -818,3 +818,36 @@ def test_eval_batches_resume_and_score_once_every_window_is_answered(tmp_path):
     evals.main(args)
     assert len((data / "evals" / "rules.test.10.batches.jsonl").read_text().splitlines()) == 10
     assert json.loads((data / "evals" / "rules.score.json").read_text())["score"]["n"] == 10
+
+
+def test_model_input_never_names_the_injected_fault():
+    """The generator's run names say which fault was injected, and an injected OOM's traceback
+    runs through faults.py. Neither may reach the model, or it reads the label off the input."""
+    from gpuops.diagnose.schema import DiagnosisInput
+
+    data = Path(__file__).resolve().parents[1] / "data" / "diagnosis"
+    for path in (data / "windows.jsonl.gz", data / "hard" / "windows.jsonl.gz"):
+        for row in dataset.read_jsonl(path):
+            text = render(DiagnosisInput.model_validate(row["input"]))
+            assert row["run_id"] not in text, row["id"]
+            for tell in ("lr_spike", "bad_shard", "faults.py", "self.fault", "ds-", "hard-"):
+                assert tell not in text, (row["id"], tell)
+
+
+def test_scrub_logs_renames_the_run_and_drops_injector_frames():
+    logs = [
+        "run ds-oom-000: 1 params",
+        "Traceback (most recent call last):",
+        '  File "/x/train.py", line 217, in main',
+        "    return trainer.train()",
+        '  File "/x/train.py", line 132, in train',
+        "    self.fault.before_step(step)",
+        '  File "/x/faults.py", line 71, in before_step',
+        '    raise MemoryError("oom")',
+        "MemoryError: out of memory",
+    ]
+    out = dataset.scrub_logs(logs, "ds-oom-000")
+    assert out[0] == f"run {dataset.public_run_id('ds-oom-000')}: 1 params"
+    assert out[-1] == "MemoryError: out of memory"
+    assert not any("faults.py" in ln or "self.fault" in ln for ln in out)
+    assert '  File "/x/train.py", line 217, in main' in out

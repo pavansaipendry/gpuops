@@ -70,6 +70,7 @@ What changed from the plan while building it:
 - [x] `ollama create`, locally and on Modal
 - [x] `diagnose_run`, with the rules as fallback
 - [x] Eval harness; rules, untuned 3B and fine-tuned 3B scored on test and the hard set
+- [ ] Rerun the fine-tune and the model evals on the fixed data (the run name in each prompt named the injected fault until December 18)
 - [ ] Diagnosis evals against Haiku and Sonnet (optional, up to $1.50)
 
 What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. On the first simulator the rules scored 100%, because every fault left an explicit signal, so the simulator was rebuilt (round 2) to hide those signals and add the noise of a real cluster. There the rules fall to 37% and the fine-tune reaches 98%. Round 2 trains on template answers; the DeepSeek rationales belong to round 1's windows. The fine-tune moved from a free Kaggle T4 to Modal so it could run data-parallel across several GPUs, which is closer to how real training is run and gives a scaling measurement to report. Serving it in Ollama turned up one trap: through Ollama's chat endpoint with a JSON schema, the model got 6 of 24 windows wrong that it gets right in free text or with the schema on the raw endpoint, so gpuops asks for free text and validates it with pydantic. Served that way it scores 0.981 on test and 0.926 on the hard set.
