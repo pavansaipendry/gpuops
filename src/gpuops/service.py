@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from .auth import LOCAL, SPEND, AccessDenied, Principal
 from .backends import Backend, BackendError, JobSpec, JobState
-from .budget import BudgetError, Ledger, estimate, load_price_book
+from .budget import BudgetError, Ledger, estimate, estimate_finetune, load_price_book
 from .config import Settings
 from .detect import DetectorConfig, detect, first_bad_step
 from .diagnose.ollama import Diagnoser, DiagnoserError, OllamaDiagnoser, modal_proxy_headers
@@ -29,6 +29,7 @@ from .models import (
     CostEstimate,
     DetectionReport,
     FaultSpec,
+    FinetuneConfig,
     LogPage,
     MetricSeries,
     MetricsQuery,
@@ -109,15 +110,26 @@ class RunService:
         resource_class: str = "cpu",
         caller: Principal = LOCAL,
         resume_step: int = 0,
+        finetune: FinetuneConfig | None = None,
     ) -> CostEstimate:
         rc = self.resource_class(resource_class)
-        est = estimate(config or TrainConfig(), rc, resume_step=resume_step, approval_usd=self.settings.approval_usd)
+        est = self._estimate(rc, config, finetune, resume_step)
         if not rc.paid:
             return est
         budget = self.ledger.budget(caller.subject)
         return est.model_copy(
             update={"budget_remaining_usd": budget.remaining_usd, "within_budget": est.max_usd <= budget.remaining_usd}
         )
+
+    def _estimate(
+        self, rc: ResourceClass, config: TrainConfig | None, finetune: FinetuneConfig | None, resume_step: int = 0
+    ) -> CostEstimate:
+        if finetune is not None:
+            try:
+                return estimate_finetune(finetune, rc, approval_usd=self.settings.approval_usd)
+            except ValueError as exc:
+                raise ServiceError(str(exc)) from exc
+        return estimate(config or TrainConfig(), rc, resume_step=resume_step, approval_usd=self.settings.approval_usd)
 
     def budget(self, caller: Principal, subject: str | None = None) -> Budget:
         subject = subject or caller.subject
@@ -143,6 +155,45 @@ class RunService:
         return self.settings.artifact_uri("runs", run_id)
 
     def _job_spec(self, run: Run, resume: Checkpoint | None) -> JobSpec:
+        argv = self._finetune_argv(run) if run.finetune is not None else self._train_argv(run, resume)
+        env = {"GPUOPS_INGEST_TOKEN": ingest_token(self.settings.ingest_secret, run.id)}
+        rc = self.prices.get(run.resource_class)
+        resources: dict[str, Any] = {}
+        if rc is not None:
+            resources = {
+                "cpu": rc.cpu or "1",
+                "memory": rc.memory or "1Gi",
+                "gpus": rc.gpus,
+                "accelerator": rc.accelerator,
+            }
+        return JobSpec(run_id=run.id, argv=argv, env=env, team=run.team, max_seconds=run.max_seconds, **resources)
+
+    def _finetune_argv(self, run: Run) -> list[str]:
+        """The diagnoser retrain, as `training/retrain_job.py` runs it inside the Modal job image."""
+        ft = run.finetune
+        assert ft is not None
+        argv = [
+            "{python}",
+            "-u",
+            "training/retrain_job.py",
+            "--run-id",
+            run.id,
+            "--ingest-url",
+            self.settings.ingest_url,
+            "--model",
+            ft.base_model,
+            "--epochs",
+            f"{ft.epochs:g}",
+            "--lr",
+            f"{ft.lr:g}",
+            "--rank",
+            str(ft.rank),
+        ]
+        if not ft.export_gguf:
+            argv.append("--no-export")
+        return argv
+
+    def _train_argv(self, run: Run, resume: Checkpoint | None) -> list[str]:
         argv = [
             "{python}",
             "-u",
@@ -161,12 +212,7 @@ class RunService:
             argv += ["--fault", run.fault.model_dump_json()]
         if resume is not None:
             argv += ["--resume-from", resume.uri, "--resume-sha256", resume.sha256]
-        env = {"GPUOPS_INGEST_TOKEN": ingest_token(self.settings.ingest_secret, run.id)}
-        rc = self.prices.get(run.resource_class)
-        resources = {}
-        if rc is not None:
-            resources = {"cpu": rc.cpu or "1", "memory": rc.memory or "1Gi", "gpus": rc.gpus}
-        return JobSpec(run_id=run.id, argv=argv, env=env, team=run.team, max_seconds=run.max_seconds, **resources)
+        return argv
 
     def _start(self, run: Run, resume: Checkpoint | None = None) -> Run:
         try:
@@ -203,6 +249,26 @@ class RunService:
             fault=fault,
         )
 
+    def launch_finetune(
+        self,
+        name: str,
+        finetune: FinetuneConfig | None = None,
+        *,
+        caller: Principal = LOCAL,
+        resource_class: str = "modal-l4x4",
+        approved_usd: float | None = None,
+    ) -> Run:
+        """Retrain the diagnostician on a GPU class: the same budget hold, approval and time cap as
+        any other run. The job's training loss and test scores arrive as the run's metrics."""
+        finetune = finetune or FinetuneConfig()
+        if not getattr(self.backend, "can_finetune", False):
+            raise ServiceError(
+                f"the {self.backend.name} backend cannot retrain the diagnostician; "
+                "run gpuops with GPUOPS_BACKEND=modal (see the README's Phase 4 section)"
+            )
+        est = self._check_spend(caller, TrainConfig(), resource_class, approved_usd, finetune=finetune)
+        return self._create_and_start(caller, est, approved_usd, name=name, config=TrainConfig(), finetune=finetune)
+
     def _check_spend(
         self,
         caller: Principal,
@@ -210,10 +276,11 @@ class RunService:
         resource_class: str,
         approved_usd: float | None,
         resume_step: int = 0,
+        finetune: FinetuneConfig | None = None,
     ) -> CostEstimate:
         """The service's own guard, independent of whatever the MCP layer asked the user."""
         rc = self.resource_class(resource_class)
-        est = estimate(config, rc, resume_step=resume_step, approval_usd=self.settings.approval_usd)
+        est = self._estimate(rc, config, finetune, resume_step)
         if rc.paid and not caller.has(SPEND):
             raise AccessDenied(f"launching on {rc.name} costs money and needs the gpu:spend scope")
         if est.needs_approval and (approved_usd is None or approved_usd + 1e-9 < est.max_usd):
@@ -508,6 +575,8 @@ class RunService:
         """
         self._owned(run_id, caller)
         parent = self.reconcile(run_id)
+        if parent.finetune is not None:
+            raise ServiceError("a diagnoser retrain keeps no checkpoints to roll back to; start a new retrain")
         overrides = overrides or {}
         fixed = set(overrides) - ROLLBACK_OVERRIDABLE
         if fixed:
@@ -558,6 +627,8 @@ class RunService:
         """What a rollback would run (config, resource class, resume step), for estimating before asking."""
         self._owned(run_id, caller)
         parent = self.store.get_run(run_id)
+        if parent.finetune is not None:
+            raise ServiceError("a diagnoser retrain keeps no checkpoints to roll back to; start a new retrain")
         config = TrainConfig.model_validate({**parent.config.model_dump(), **(overrides or {})})
         step = 0
         if checkpoint_id is not None:

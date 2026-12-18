@@ -106,6 +106,8 @@ ADDED_COLUMNS = [
     ("runs", "max_usd", "REAL NOT NULL DEFAULT 0"),
     ("runs", "max_seconds", "REAL"),
     ("runs", "approved_usd", "REAL"),
+    # Phase 4: a run that retrains the diagnostician carries its settings here (JSON).
+    ("runs", "finetune", "TEXT"),
 ]
 
 

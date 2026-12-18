@@ -24,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from gpuops.diagnose import evals  # noqa: E402
+from gpuops.diagnose.chat_date import PROMPT_DATE, pin_chat_date  # noqa: E402
 from gpuops.diagnose.schema import Diagnosis, DiagnosisInput  # noqa: E402
 from gpuops.diagnose.window import SYSTEM_PROMPT, render  # noqa: E402
 
@@ -60,6 +61,7 @@ def run(args: argparse.Namespace) -> None:
 
     tok = AutoTokenizer.from_pretrained(args.model)
     tok.padding_side = "left"  # generation continues from the right edge
+    pin_chat_date(tok, args.prompt_date)  # the date training and Ollama use, not today's
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
@@ -120,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=None, help="an evenly spaced sample of N windows")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--max-new-tokens", type=int, default=512)
+    p.add_argument("--prompt-date", default=PROMPT_DATE, help="the Today Date every prompt carries")
     args = p.parse_args(argv)
     if args.cmd == "run":
         run(args)

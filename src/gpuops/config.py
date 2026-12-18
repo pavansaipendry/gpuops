@@ -22,7 +22,7 @@ class Settings:
     """`sqlite:///path` for local dev, `postgresql://...` for anything shared."""
 
     backend: str = "local"
-    """Which compute backend runs jobs: `local` (subprocesses) or `kubernetes`."""
+    """Which compute backend runs jobs: `local` (subprocesses), `kubernetes` or `modal` (cloud GPUs)."""
 
     artifact_root: str = ".gpuops/artifacts"
     """Where checkpoints and archived logs go. A path, `file://` URI or `s3://bucket/prefix`."""
@@ -94,6 +94,16 @@ class Settings:
     ollama_model: str = "gpuops-diagnose"
     ollama_timeout: float = 60.0
 
+    # -- Phase 4: Modal ----------------------------------------------------------------------
+
+    modal_app: str = "gpuops-train"
+    """Deployed Modal app that holds `run_job` (`modal deploy training/modal_app.py`)."""
+
+    modal_ingest: str = "queue"
+    """How Modal jobs report metrics: `queue` (through a Modal Queue that gpuops relays to its own
+    ingest API, so gpuops can stay on localhost) or `direct` (to GPUOPS_INGEST_URL, which must then
+    be reachable from the internet)."""
+
     @classmethod
     def from_env(cls) -> Settings:
         kwargs: dict[str, object] = {
@@ -125,6 +135,8 @@ class Settings:
             ollama_url=_env("GPUOPS_OLLAMA_URL", cls.ollama_url),
             ollama_model=_env("GPUOPS_OLLAMA_MODEL", cls.ollama_model),
             ollama_timeout=float(_env("GPUOPS_OLLAMA_TIMEOUT", str(cls.ollama_timeout))),
+            modal_app=_env("GPUOPS_MODAL_APP", cls.modal_app),
+            modal_ingest=_env("GPUOPS_MODAL_INGEST", cls.modal_ingest),
         )
         if secret := os.environ.get("GPUOPS_INGEST_SECRET"):
             kwargs["ingest_secret"] = secret

@@ -63,6 +63,25 @@ class TrainConfig(BaseModel):
     hard_batch_frac: float = Field(default=0.2, gt=0, le=1)
 
 
+DEFAULT_DIAGNOSER_BASE = "meta-llama/Llama-3.2-3B-Instruct"
+
+
+class FinetuneConfig(BaseModel):
+    """A retrain of the gpuops diagnostician: QLoRA on the committed diagnosis windows,
+    data-parallel across the class's GPUs, then merge, score on the test windows and GGUF export."""
+
+    epochs: float = Field(default=2.0, gt=0, le=4)
+    lr: float = Field(default=2e-4, gt=0, le=1e-2)
+    rank: int = Field(default=16, ge=4, le=64, description="LoRA rank.")
+    base_model: str = Field(
+        default=DEFAULT_DIAGNOSER_BASE,
+        max_length=200,
+        pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+        description="Hugging Face model id. Must already be in the Modal volume or downloadable with your token.",
+    )
+    export_gguf: bool = Field(default=True, description="Convert the merged model to GGUF for Ollama.")
+
+
 class Run(BaseModel):
     id: str
     name: str
@@ -87,6 +106,9 @@ class Run(BaseModel):
     max_usd: float = Field(default=0.0, description="Most the run can cost before its time cap stops it.")
     max_seconds: float | None = Field(default=None, description="Time cap; the run is stopped after this.")
     approved_usd: float | None = Field(default=None, description="Amount the user approved, if approval was asked.")
+    finetune: FinetuneConfig | None = Field(
+        default=None, description="Set when the run retrains the diagnostician; `config` is unused then."
+    )
 
 
 class RunList(BaseModel):
@@ -202,6 +224,7 @@ class ResourceClass(BaseModel):
     cpu: str | None = None
     memory: str | None = None
     gpus: int = 0
+    accelerator: str | None = Field(default=None, description="Cloud GPU type and count, e.g. 'L4:4' (Modal).")
     description: str = ""
 
     @property

@@ -41,7 +41,7 @@ from .service import RunService
 from .store import NotFound
 
 IDENTIFIER = "io.modelcontextprotocol/tasks"
-TASK_TOOLS = frozenset({"launch_run", "rollback_run"})
+TASK_TOOLS = frozenset({"launch_run", "rollback_run", "retrain_diagnoser"})
 TTL_MS = 7 * 24 * 3600 * 1000
 POLL_MS = 5000
 
