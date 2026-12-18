@@ -1,0 +1,82 @@
+{
+  "run": "20261217-174022-4xL4",
+  "gpus": 4,
+  "train": {
+    "base_model": "/vol/models/unsloth--Llama-3.2-3B-Instruct",
+    "train_examples": 1663,
+    "eval_examples": 216,
+    "eval_loss": 0.010523458011448383,
+    "train_loss": 0.10016710730269551,
+    "epochs": 2.0,
+    "lr": 0.0002,
+    "rank": 16,
+    "smoke": false,
+    "world_size": 4,
+    "gpu": "NVIDIA L4",
+    "per_device_batch": 4,
+    "grad_accum": 1,
+    "global_batch": 16,
+    "precision": "bf16",
+    "train_runtime_s": 1030.8,
+    "tokens_per_s": 4498.5
+  },
+  "score": {
+    "n": 215,
+    "valid": 1.0,
+    "accuracy": 0.977,
+    "macro_f1": 0.985,
+    "action": 0.977,
+    "onset": 0.976,
+    "grounded": 0.981,
+    "latency_ms_p50": 1128.4,
+    "latency_ms_p95": 1304.9,
+    "per_class": {
+      "healthy": {
+        "precision": 0.977,
+        "recall": 0.966,
+        "f1": 0.971,
+        "support": 87
+      },
+      "lr_spike": {
+        "precision": 1.0,
+        "recall": 0.941,
+        "f1": 0.97,
+        "support": 34
+      },
+      "nan_loss": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 14
+      },
+      "data_stall": {
+        "precision": 0.939,
+        "recall": 1.0,
+        "f1": 0.969,
+        "support": 31
+      },
+      "oom": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 8
+      },
+      "bad_shard": {
+        "precision": 0.971,
+        "recall": 1.0,
+        "f1": 0.985,
+        "support": 33
+      },
+      "preemption": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 8
+      }
+    }
+  },
+  "minutes": {
+    "train": 18.7,
+    "total": 21.8
+  }
+}
