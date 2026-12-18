@@ -312,6 +312,19 @@ def main(argv: list[str] | None = None) -> int:
             if not p.get("ok"):
                 print(f"    error: {p.get('error')}")
         print(f"{bad} wrong out of {len(preds)}")
+        if args.only:
+
+            def right(p: dict[str, Any]) -> bool:
+                cls = (p.get("diagnosis") or {}).get("failure_class")
+                return bool(p.get("ok")) and cls == truth[p["id"]]["label"]["failure_class"]
+
+            other_missed = [p["id"] for p in read_jsonl(args.only) if p["id"] in truth and not right(p)]
+            mine = {p["id"]: p for p in preds}
+            print(f"\nThe {len(other_missed)} windows that {args.only.name} got wrong, in this run:")
+            for wid in other_missed:
+                p = mine.get(wid)
+                said = "not in this file" if p is None else "right" if right(p) else "also wrong"
+                print(f"  {wid}: {said}")
         return 0
     if args.cmd == "report":
         print(report(results))
