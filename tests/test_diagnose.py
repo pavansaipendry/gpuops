@@ -780,3 +780,11 @@ def test_gpu_eval_parses_wrapped_json_the_same_for_every_model():
         assert eval_hf.parse(text).failure_class == "healthy"
     with pytest.raises(Exception):  # noqa: B017 - any validation error is a scored miss
         eval_hf.parse("no json here")
+
+
+def test_eval_limit_samples_across_the_whole_split():
+    from gpuops.diagnose.evals import test_rows
+
+    rows = test_rows(Path("data/diagnosis"), "test", 40)
+    assert len(rows) == 40 and len({r["id"] for r in rows}) == 40
+    assert len({r["label"]["failure_class"] for r in rows}) == 7

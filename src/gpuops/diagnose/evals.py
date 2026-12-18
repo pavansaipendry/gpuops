@@ -46,7 +46,14 @@ ANTHROPIC_MAX_TOKENS = 4000
 
 
 def test_rows(data: Path, split: str = "test", limit: int | None = None) -> list[dict[str, Any]]:
-    return [r for r in read_jsonl(data / "windows.jsonl.gz") if r["split"] == split][:limit]
+    """The windows of one split. With a limit, an evenly spaced sample across the whole split.
+
+    The file is grouped by fault kind, so the first N windows would all be healthy ones.
+    """
+    rows = [r for r in read_jsonl(data / "windows.jsonl.gz") if r["split"] == split]
+    if limit is None or limit >= len(rows):
+        return rows
+    return [rows[i * len(rows) // limit] for i in range(limit)]
 
 
 def slug(backend: str) -> str:
@@ -199,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--backend", required=True, help="rules | ollama:<model> | anthropic:<model>")
     r.add_argument("--data", type=Path, default=Path("data/diagnosis"))
     r.add_argument("--split", default="test")
-    r.add_argument("--limit", type=int, default=None)
+    r.add_argument("--limit", type=int, default=None, help="an evenly spaced sample of N windows")
     r.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     r.add_argument("--max-usd", type=float, default=0.25, help="hard cap for anthropic backends (default 0.25)")
     r.add_argument("--effort", default="low", help="anthropic effort level (default low: this is classification)")

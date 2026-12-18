@@ -355,6 +355,8 @@ ollama create gpuops-diagnose -f deploy/ollama/Modelfile
 GPUOPS_DIAGNOSER=ollama gpuops serve
 ```
 
+On a MacBook Air (CPU and integrated GPU, the 8-bit GGUF) one diagnosis takes about 14 seconds (p50 13.9 s, p95 15.3 s over 30 windows), with valid, grounded JSON on every answer. That is fine for an agent looking into a failed run, and too slow to put in front of every metric update, which is why the deterministic detector raises the alarm and the model only explains it.
+
 Or on Modal, scaled to zero when idle: `modal deploy training/modal_app.py` serves the latest exported model with Ollama on a T4 ($0.54 an hour while it runs). It stops 5 minutes after the last request and costs nothing while stopped; the first request after that waits a minute or two while it starts. The endpoint requires a Modal proxy token, so a stranger who finds the URL cannot spend your credit. Create one under Settings > Proxy Auth Tokens in Modal, then in your own shell:
 
 ```bash

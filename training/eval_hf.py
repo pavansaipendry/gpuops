@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data", type=Path, default=Path("data/diagnosis"))
     p.add_argument("--out", type=Path, default=Path("training/out/eval"))
     p.add_argument("--split", default="test", help="test, or hard with --data data/diagnosis/hard")
-    p.add_argument("--limit", type=int, default=None, help="only the first N test windows")
+    p.add_argument("--limit", type=int, default=None, help="an evenly spaced sample of N windows")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--max-new-tokens", type=int, default=512)
     args = p.parse_args(argv)
