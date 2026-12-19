@@ -70,15 +70,15 @@ What changed from the plan while building it:
 - [x] `ollama create`, locally and on Modal
 - [x] `diagnose_run`, with the rules as fallback
 - [x] Eval harness; rules, untuned 3B and fine-tuned 3B scored on test and the hard set
-- [ ] Rerun the fine-tune and the model evals on the fixed data (the run name in each prompt named the injected fault until December 18)
+- [x] Rerun the fine-tune and the model evals on the fixed data (the run name in each prompt named the injected fault until December 18)
 - [ ] Diagnosis evals against Haiku and Sonnet (optional, up to $1.50)
 
-What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. On the first simulator the rules scored 100%, because every fault left an explicit signal, so the simulator was rebuilt (round 2) to hide those signals and add the noise of a real cluster. There the rules fall to 37%. The fine-tune first scored 98%, but its prompts leaked the label through the run's name; retrained on the fixed data it scores 83% on test. Round 2 trains on template answers; the DeepSeek rationales belong to round 1's windows. The fine-tune moved from a free Kaggle T4 to Modal so it could run data-parallel across several GPUs, which is closer to how real training is run and gives a scaling measurement to report. Serving it in Ollama turned up one trap: through Ollama's chat endpoint with a JSON schema, the model got 6 of 24 windows wrong that it gets right in free text or with the schema on the raw endpoint, so gpuops asks for free text and validates it with pydantic. Served that way it scored 0.981 on test and 0.926 on the hard set, on the leaky prompts; the served eval is being rerun.
+What changed from the plan: the label for each window comes from the fault injector, and the teacher only writes the wording, so a wrong teacher answer can never become a wrong label. On the first simulator the rules scored 100%, because every fault left an explicit signal, so the simulator was rebuilt (round 2) to hide those signals and add the noise of a real cluster. There the rules fall to 37%. The fine-tune first scored 98%, but its prompts leaked the label through the run's name; retrained on the fixed data it scores 83% on test and 61% on the hard set, against 42% and 36% for the untuned model. Round 2 trains on template answers; the DeepSeek rationales belong to round 1's windows. The fine-tune moved from a free Kaggle T4 to Modal so it could run data-parallel across several GPUs, which is closer to how real training is run and gives a scaling measurement to report. Serving it in Ollama turned up one trap: through Ollama's chat endpoint with a JSON schema, the model got 6 of 24 windows wrong that it gets right in free text or with the schema on the raw endpoint, so gpuops asks for free text and validates it with pydantic. Served that way it scores 0.828 on test and 0.601 on the hard set on the fixed data.
 
 ### Phase 4: Real GPU (week 7, about $2.40 of a $5 deposit)
 
-- [ ] Cloud GPU backend with checkpoint sync, instance TTL and auto-cancel
-- [ ] Retrain the diagnostician through gpuops itself, with a fixed date in the chat template so the prompt never changes with the day
+- [x] Cloud GPU backend with checkpoint sync, instance TTL and auto-cancel (Modal: the run's time cap is the container's hard timeout, cancel stops the container, artifacts go to a Modal volume)
+- [x] Retrain the diagnostician through gpuops itself, with a fixed date in the chat template so the prompt never changes with the day (`run-19d77ce1d6`, about $1.54 of Modal credit)
 - [ ] One hour of vLLM serving benchmark
 
 Nothing is rented before this phase, and only once the Phase 2 budget guard exists.

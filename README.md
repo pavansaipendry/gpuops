@@ -21,8 +21,8 @@ The end goal: the diagnosis model in step 4 is trained by gpuops itself, through
 | 0. Skeleton | MCP server on stdio, Postgres, checkpoint store, tiny GPT job, launch / get / list / cancel | Done |
 | 1. See and recover | Metric ingest, log and metric resources with cursors, `subscriptions/listen`, checkpoints with lineage, fault injector, deterministic detector, `rollback_run` | Done, except multi-pod `gloo` runs and the hung-rank fault |
 | 2. Real infra | Sign-in with OAuth scopes, budget ledger, `estimate_cost`, single-use spend approval via MRTR, time caps, tasks extension, per-team Kueue queues | Done, except a live Kueue check and a load-balanced 2-replica deploy |
-| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Built. The model scores were inflated by a label leak in the prompts, found on December 18 and fixed in the data. Retrained on the fixed data, the fine-tune scores 0.828 on test (0.977 with the leak); the hard-set and untuned-model evals are being rerun. Hand-written rules: 0.37 on test, 0.22 on a harder held-out set. Hosted Haiku and Sonnet baselines not run |
-| 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel, diagnoser retrained through gpuops' own tools | Built and tested against a stand-in for Modal; the first real retrain is one command away. vLLM serving benchmark not done |
+| 3. Train the diagnostician | Labelled fault windows, teacher rationales under a spend cap, multi-GPU QLoRA on Modal (DDP), Ollama serving, `diagnose_run`, evals | Done. Fine-tuned 3B: 0.83 on test and 0.61 on a harder held-out set, against 0.42 and 0.36 for the untuned model and 0.37 and 0.22 for hand-written rules. These are the scores after a label leak in the prompts was found and fixed on December 18. Hosted Haiku and Sonnet baselines not run |
+| 4. Real GPU | Cloud GPU backend with TTLs and auto-cancel, diagnoser retrained through gpuops' own tools | Done, except the vLLM serving benchmark. The diagnoser was retrained on 4 x L4 through gpuops' own `retrain_diagnoser` tool, with the cost estimate, approval and time cap in the path, for about $1.54 |
 | 5. Prove it | Agent scenarios, traces and dashboards, numbers in this README | In progress. 40 agent scenarios, OpenTelemetry traces and a Grafana dashboard, and a two-replica deploy behind a load balancer are done; the model-driven agent run and the demo video are not |
 
 The full plan, with the reasoning behind each choice, is in [docs/roadmap.md](docs/roadmap.md).
@@ -47,10 +47,11 @@ What Phase 3 proves, in `src/gpuops/diagnose/`, `training/` and `tests/test_diag
 | Diagnoser | Test (215 windows) | Hard held-out set (747 windows) | Onset on the hard set |
 |---|---|---|---|
 | Hand-written rules | 0.372 | 0.216 | 0.531 |
-| Llama 3.2 3B, fine-tuned on the fixed data | 0.828 | not scored yet | not scored yet |
-| Llama 3.2 3B, untuned | being rerun | being rerun | being rerun |
+| Llama 3.2 3B, untuned | 0.419 | 0.363 | 0.506 |
+| Llama 3.2 3B, fine-tuned | 0.828 | 0.606 | 0.946 |
+| Same fine-tune, served by Ollama (8-bit) | 0.828 | 0.601 | 0.950 |
 
-**The earlier model scores were not valid.** On December 18 the miss list showed that every prompt began with the generator's name for the run, such as `ds-lr_spike-006`, and the name says which fault was injected. An injected OOM's traceback also ran through `faults.py`. So the models could read the label off the first line. The tell: on the hard set, all 25 false alarms came from runs that fail later, in windows that end before the fault starts, while the 216 windows from healthy runs drew none. The data now gives each run a neutral name and drops the injector's traceback frames, a test checks that no input names a fault, and the fine-tune was retrained on the fixed data. It now scores 0.828 on test, down from 0.977. The untuned model and the hard set are being rerun, and the old model scores are kept only in the full table below. The rules never read the name, and their scores are unchanged on the fixed data.
+**The earlier model scores were not valid.** On December 18 the miss list showed that every prompt began with the generator's name for the run, such as `ds-lr_spike-006`, and the name says which fault was injected. An injected OOM's traceback also ran through `faults.py`. So the models could read the label off the first line. The tell: on the hard set, all 25 false alarms came from runs that fail later, in windows that end before the fault starts, while the 216 windows from healthy runs drew none. The data now gives each run a neutral name and drops the injector's traceback frames, a test checks that no input names a fault, and every model was retrained or rescored on the fixed data; the table above has those scores. The fine-tune fell from 0.977 to 0.828 on test and from 0.914 to 0.606 on the hard set, and the untuned model fell from 0.828 to 0.419, so most of what the base model seemed to know came from the name. The fine-tune still beats it by about 0.4 on test and 0.24 on the hard set. The rules never read the name, and their scores are unchanged on the fixed data. The old scores are kept in a table of their own under [Training the diagnostician](#training-the-diagnostician).
 
 Accuracy is the share of windows given the right failure class. Full tables, the round 1 result that was too easy, and how the hard set differs are in [Training the diagnostician](#training-the-diagnostician).
 
@@ -336,19 +337,31 @@ The model's input gained one section, "Outlier steps", which lists every slow st
 |---|---|---|---|---|---|---|
 | Rules | test (215) | 0.372 | 0.543 | 1.0 | 0.672 | 1.0 |
 | Rules | hard (747) | 0.216 | 0.497 | 1.0 | 0.531 | 1.0 |
+| Llama 3.2 3B, untuned | test (215) | 0.419 | 0.294 | 1.0 | 0.816 | 0.884 |
+| Llama 3.2 3B, untuned | hard (747) | 0.363 | 0.293 | 0.999 | 0.506 | 0.916 |
+| Fine-tuned, 4 x L4 | test (215) | 0.828 | 0.854 | 1.0 | 1.0 | 0.986 |
+| Fine-tuned, 4 x L4 | hard (747) | 0.606 | 0.680 | 1.0 | 0.946 | 0.991 |
+| Fine-tuned, served by Ollama (8-bit GGUF) | test (215) | 0.828 | 0.854 | 1.0 | 1.0 | 0.981 |
+| Fine-tuned, served by Ollama (8-bit GGUF) | hard (747) | 0.601 | 0.670 | 1.0 | 0.950 | 0.989 |
+
+These are run `run-19d77ce1d6`, trained on the fixed data through gpuops' own `retrain_diagnoser` tool on Modal: 18.8 minutes of training on 4 x L4 and about $1.54 in all. Its results are in `training/results/run-19d77ce1d6.json`, `.baselines.json` and `.ollama-eval.json`.
+
+Scored on the prompts that leaked the label through the run's name (see the note under the first table). These overstate both models and are kept only as a record:
+
+| Model, leaky prompts | Set | Accuracy | Macro-F1 | Valid JSON | Onset | Grounded |
+|---|---|---|---|---|---|---|
 | Llama 3.2 3B, untuned | test (215) | 0.828 | 0.813 | 0.995 | 0.669 | 0.907 |
 | Llama 3.2 3B, untuned | hard (747) | 0.732 | 0.759 | 0.997 | 0.375 | 0.933 |
 | Fine-tuned, 4 x L4 | test (215) | 0.977 | 0.985 | 1.0 | 0.976 | 0.981 |
 | Fine-tuned, 4 x L4 | hard (747) | 0.914 | 0.947 | 1.0 | 0.743 | 0.987 |
 | Fine-tuned, served by Ollama (8-bit GGUF) | test (215) | 0.981 | 0.988 | 1.0 | 0.976 | 0.977 |
 | Fine-tuned, served by Ollama (8-bit GGUF) | hard (747) | 0.926 | 0.955 | 1.0 | 0.742 | 0.987 |
-| Fine-tuned on the fixed data, 4 x L4 | test (215) | 0.828 | 0.854 | 1.0 | 1.0 | 0.986 |
 
-The untuned and fine-tuned rows above were scored on prompts that leaked the label through the run's name (see the note under the first table), so they overstate both models; they stay here until the rerun replaces them. The last row is the rerun on the fixed data: run `run-19d77ce1d6`, launched through gpuops' own `retrain_diagnoser` tool on Modal, 18.8 minutes of training on 4 x L4 and about $1.54 in all. The untuned model has not been scored on the fixed data yet, so whether fine-tuning still beats it is open.
+This time the benchmark has room in it. The rules get about a third of the test windows right. The untuned 3B model reading the same outlier lines barely beats them (0.42 on test), and its macro-F1 of 0.29 shows it leans on a few classes. Fine-tuning on 1,663 windows takes test accuracy to 0.83 and macro-F1 to 0.85. On the hard set, which differs from training in model shape, noise and fault ranges, it drops to 0.61, but it pins the step where the fault started 95% of the time, against 51% for the base model, and it almost never cites a number that isn't in its input.
 
-This time the benchmark has room in it. The rules get about a third of the test windows right. The untuned 3B model reading the same outlier lines does much better (0.83), but it is weaker at pinning the step where the fault started and cites numbers that aren't in its input about one answer in ten. On the leaky prompts, fine-tuning on 1,663 windows took test accuracy to 0.98 (0.83 on the fixed data), and on the hard set, which differs from training in model shape, noise and fault ranges, it holds at 0.91 with the onset step right three times out of four, against 0.38 for the base model. Run `20261217-174022-4xL4`, trained in 18.7 minutes on 4 x L4.
+The misses have one main shape. On test, most are LR-spike windows called bad shard, with a few called healthy: both faults show as a jump in the loss, and the model has not learned to tell a jump the learning rate caused from one a bad batch caused. On the hard set the same mix-up shows up again, along with windows from healthy and noisy runs called bad shard, where a harmless loss blip in noisier data reads to the model as a bad batch. Telling these apart needs more than the loss line, such as the learning rate next to it, so that is where the next round of data would go.
 
-The served rows run the exported 8-bit GGUF in Ollama through the same `OllamaDiagnoser` that `diagnose_run` uses, so they are what the MCP tool actually gives; quantizing to 8 bits cost nothing measurable. On the hard set, most of the misses listed first are windows from LR-spike runs labelled healthy that the model called LR spikes, and bad-shard windows it called healthy. Every miss is in `training/results/20261217-174022-4xL4.ollama-eval.json`.
+The served rows run the exported 8-bit GGUF in Ollama through the same `OllamaDiagnoser` that `diagnose_run` uses, so they are what the MCP tool actually gives. Quantizing to 8 bits cost nothing measurable: the same 0.828 on test and 0.601 against 0.606 on the hard set. Every miss is listed in `training/results/run-19d77ce1d6.ollama-eval.json`.
 
 The rules now mistake almost every harmless slow step for a stall and every LR spike for a stall or a bad shard. The classes are still separable from the input: every labelled stall, bad shard and LR spike shows in the outlier lines at its onset step, and every template answer cites numbers that are in its input.
 
@@ -381,7 +394,7 @@ The 8-bit GGUF takes about 14 seconds per diagnosis on a MacBook Air (p50 13.9 s
 
 The prompts match the training layout apart from the "Today Date" line that Llama's template stamps in the system turn, and none is cut off (the longest is 1,395 tokens against a 4,096 context). The 6 misses are the same windows every time: 5 LR spikes and bad shards called healthy, and one LR spike called a bad shard. Only one combination fails: the chat endpoint with the schema. The same prompt text sent raw with the same schema scores 100% at every date tried, and so does the chat endpoint without the schema. So the date was not the cause (matching the training date was the first guess, and it changed nothing), and neither is the schema alone; it is something in how Ollama's chat path applies the schema, which this check does not trace further. gpuops now asks the chat endpoint for free text and checks the answer with pydantic, falling back to the rules if it is not valid JSON; the fine-tune wrote valid JSON on every window of every eval without the schema. `OllamaDiagnoser(..., schema=True)` turns the schema back on.
 
-`modal run training/modal_app.py::ollama_eval --run-name <run>` scores that served path end to end on the whole test and hard sets, split across 4 L4 containers: about 16 minutes and $1.10 of credit (at most $2.82). It scored 0.981 on test and 0.926 on the hard set, at about 2.3 seconds per diagnosis (p95 3.5 s), in line with the eval on Modal.
+`modal run training/modal_app.py::ollama_eval --run-name <run>` scores that served path end to end on the whole test and hard sets, split across 4 L4 containers: about 16 minutes and $1.10 of credit (at most $2.82). On the fixed data it scored 0.828 on test and 0.601 on the hard set, at about 2.3 seconds per diagnosis (p95 3.5 s), in line with the eval on Modal.
 
 Or on Modal, scaled to zero when idle: `modal deploy training/modal_app.py` serves the latest exported model with Ollama on a T4 ($0.54 an hour while it runs). It stops 5 minutes after the last request and costs nothing while stopped; the first request after that waits a minute or two while it starts. The endpoint requires a Modal proxy token, so a stranger who finds the URL cannot spend your credit. Create one under Settings > Proxy Auth Tokens in Modal, then in your own shell:
 
