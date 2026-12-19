@@ -1,0 +1,46 @@
+{
+  "run": "run-19d77ce1d6",
+  "gpus": 4,
+  "data": {
+    "template": 2094,
+    "train": 1663,
+    "val": 216,
+    "test": 215
+  },
+  "train": {
+    "base_model": "/vol/models/unsloth--Llama-3.2-3B-Instruct",
+    "train_examples": 1663,
+    "eval_examples": 216,
+    "eval_loss": 0.015024908818304539,
+    "train_loss": 0.10252260927182551,
+    "epochs": 2.0,
+    "lr": 0.0002,
+    "rank": 16,
+    "smoke": false,
+    "world_size": 4,
+    "gpu": "NVIDIA L4",
+    "per_device_batch": 4,
+    "grad_accum": 1,
+    "global_batch": 16,
+    "precision": "bf16",
+    "train_runtime_s": 1039.6,
+    "tokens_per_s": 4462.0
+  },
+  "score": {
+    "n": 215,
+    "valid": 1.0,
+    "accuracy": 0.828,
+    "macro_f1": 0.854,
+    "action": 0.828,
+    "onset": 1.0,
+    "grounded": 0.986,
+    "latency_ms_p50": 893.7,
+    "latency_ms_p95": 1306.7
+  },
+  "saved": "/vol/runs/run-19d77ce1d6",
+  "gguf": "/vol/runs/run-19d77ce1d6/gpuops-diagnose-q8_0.gguf",
+  "minutes": {
+    "train": 18.8,
+    "total": 22.0
+  }
+}

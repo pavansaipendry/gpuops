@@ -1,0 +1,175 @@
+{
+  "run": "run-19d77ce1d6",
+  "base_model": "/vol/models/unsloth--Llama-3.2-3B-Instruct",
+  "gpus": 4,
+  "scores": {
+    "base-test": {
+      "n": 215,
+      "valid": 1.0,
+      "accuracy": 0.419,
+      "macro_f1": 0.294,
+      "action": 0.419,
+      "onset": 0.816,
+      "grounded": 0.884,
+      "latency_ms_p50": 1262.9,
+      "latency_ms_p95": 3128.3,
+      "per_class": {
+        "healthy": {
+          "precision": 0.571,
+          "recall": 0.598,
+          "f1": 0.584,
+          "support": 87
+        },
+        "lr_spike": {
+          "precision": 0.284,
+          "recall": 0.794,
+          "f1": 0.419,
+          "support": 34
+        },
+        "nan_loss": {
+          "precision": 1.0,
+          "recall": 0.143,
+          "f1": 0.25,
+          "support": 14
+        },
+        "data_stall": {
+          "precision": 0.071,
+          "recall": 0.032,
+          "f1": 0.044,
+          "support": 31
+        },
+        "oom": {
+          "precision": 0.615,
+          "recall": 1.0,
+          "f1": 0.762,
+          "support": 8
+        },
+        "bad_shard": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 33
+        },
+        "preemption": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 8
+        }
+      },
+      "minutes": 1.8
+    },
+    "base-hard": {
+      "n": 747,
+      "valid": 0.999,
+      "accuracy": 0.363,
+      "macro_f1": 0.293,
+      "action": 0.363,
+      "onset": 0.506,
+      "grounded": 0.916,
+      "latency_ms_p50": 1336.8,
+      "latency_ms_p95": 2015.3,
+      "per_class": {
+        "healthy": {
+          "precision": 0.547,
+          "recall": 0.368,
+          "f1": 0.44,
+          "support": 302
+        },
+        "lr_spike": {
+          "precision": 0.292,
+          "recall": 0.848,
+          "f1": 0.434,
+          "support": 164
+        },
+        "nan_loss": {
+          "precision": 1.0,
+          "recall": 0.2,
+          "f1": 0.333,
+          "support": 40
+        },
+        "data_stall": {
+          "precision": 0.024,
+          "recall": 0.012,
+          "f1": 0.016,
+          "support": 82
+        },
+        "oom": {
+          "precision": 0.706,
+          "recall": 1.0,
+          "f1": 0.828,
+          "support": 12
+        },
+        "bad_shard": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 135
+        },
+        "preemption": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 12
+        }
+      },
+      "minutes": 5.5
+    },
+    "finetuned-hard": {
+      "n": 747,
+      "valid": 1.0,
+      "accuracy": 0.606,
+      "macro_f1": 0.68,
+      "action": 0.606,
+      "onset": 0.946,
+      "grounded": 0.991,
+      "latency_ms_p50": 938.1,
+      "latency_ms_p95": 1164.0,
+      "per_class": {
+        "healthy": {
+          "precision": 0.616,
+          "recall": 0.947,
+          "f1": 0.747,
+          "support": 302
+        },
+        "lr_spike": {
+          "precision": 0.983,
+          "recall": 0.354,
+          "f1": 0.52,
+          "support": 164
+        },
+        "nan_loss": {
+          "precision": 0.976,
+          "recall": 1.0,
+          "f1": 0.988,
+          "support": 40
+        },
+        "data_stall": {
+          "precision": 0.625,
+          "recall": 0.183,
+          "f1": 0.283,
+          "support": 82
+        },
+        "oom": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 12
+        },
+        "bad_shard": {
+          "precision": 0.222,
+          "recall": 0.222,
+          "f1": 0.222,
+          "support": 135
+        },
+        "preemption": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 12
+        }
+      },
+      "minutes": 3.6
+    }
+  }
+}
